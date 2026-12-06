@@ -51,6 +51,35 @@ STATE_FILE=/var/lib/shop-alarm/state.json HEALTH_ADDR=:9101 \
 
 The MQTT alarm control panel is registered via discovery by shop-alarm itself (no YAML needed), together with two chained buttons: **Werkstatt silence (ACK)** and **Werkstatt re-arm (REARM)**, both available only while the alarm is `triggered` (HA's alarm card has only Arm away / Disarm). Notifications are Home Assistant's job: shop-alarm publishes state, fault, attributes (`state`, `since`, `door`, `pirs`, `audio`, `faults`, `profile`, `review_id`, `trigger`) and audit events, and the HA-app automations turn them into pushes — the alarm-triggered push is a *critical* alert (bypasses the iPhone's silent switch / DND). They live in `ha/shop_alarm.yaml.j2` (one HA package: the two helpers plus all six automations); the shop-alarm deploy in `uhlig-it/infrastructure` renders it to `/opt/homeassistant/packages/shop_alarm.yaml`. The fire/smoke push is owned by the mic node's package in `esp32-mic-node`. The panel was renamed to `alarm_control_panel.werkstatt` in the HA UI (2026-09-22). Siri (iPhone and Watch) and the door NFC tags are documented in `docs/siri-and-nfc.md`.
 
+## State machine
+
+The implementation is `internal/alarm/state.go` (`Core`). Every front end enters through the same commands; there is no separate state machine for the panel, Siri, the NFC tags or `mosquitto_pub`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> disarmed
+    disarmed --> disarmed: ARM_AWAY refused (preconditions)
+    disarmed --> arming: ARM_AWAY (preconditions ok)
+    arming --> armed_away: door closes
+    arming --> armed_away: exit delay expires, door closed
+    arming --> arming: exit delay expires, door open or unknown (escalation)
+    arming --> triggered: escalation expires (door_open)
+    arming --> disarmed: DISARM
+    armed_away --> pending: door opened / PIR / person review
+    armed_away --> triggered: fire or smoke
+    armed_away --> triggered: camera or bridge loss after grace
+    armed_away --> disarmed: DISARM
+    pending --> triggered: entry delay expires
+    pending --> triggered: fire or smoke
+    pending --> triggered: camera or bridge loss after grace
+    pending --> disarmed: DISARM
+    triggered --> triggered: ACK (silence, stay triggered)
+    triggered --> armed_away: REARM
+    triggered --> disarmed: DISARM
+```
+
+Every `DISARM` edge is the same path and runs the disarm actor sequence. Door and person events while `pending` are audited but do not restart the entry deadline, so they are not drawn. Fire or smoke while `disarmed` is audited as `fire_disarmed` and does not change state. `DISARM` while already `disarmed` is accepted by the machine and re-runs the actor sequence; the HA and NFC front ends skip it. A restart restores the persisted state and deadlines; `[*] --> disarmed` is the fresh-start path.
+
 ## Operating the alarm
 
 * The state stays `triggered` until it is **disarmed**; `ACK` only silences the notifications and the strobe and leaves the state `triggered`; `REARM` returns it straight to `armed_away` without the disarm actor sequence (no lights/power/radio), for clearing a false or supervision alarm while the shop stays armed. Disarm from the HA panel (`alarm_control_panel.werkstatt`), the outside NFC tag, Siri on the iPhone/Watch, or `mosquitto_pub -t <root>/alarm/cmnd -m DISARM`; the inside NFC tag arms. Setup: `docs/siri-and-nfc.md`.

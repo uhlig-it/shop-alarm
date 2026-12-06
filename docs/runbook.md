@@ -54,7 +54,7 @@ Arming assumes "the door closed ⇒ you have left". If the door was **already op
 3. you open the door again to actually step out → `pending`, the 30 s entry delay starts.
 4. if you do not disarm within those 30 s → `triggered` (source `entry_delay`).
 
-So arm **after** the door is closed, or arm and leave in one motion (arm → open → close, without re-opening). The state machine is intentionally unchanged here (user decision 2026-09-24); this is a usage case, not a bug.
+So arm **after** the door is closed, or arm and leave in one motion (arm → open → close, without re-opening). The state machine is intentionally unchanged here (user decision 2026-09-24); this is a usage case, not a bug. The transition diagram is in the [README](../README.md#state-machine).
 
 The inside NFC tag follows the same rule: open the door, scan the tag, step out and close the door (or scan with the door closed and open/close it immediately). Do not arm and then stay inside past the exit delay. Details: `docs/siri-and-nfc.md`.
 

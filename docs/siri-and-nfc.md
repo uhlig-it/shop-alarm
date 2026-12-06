@@ -104,7 +104,7 @@ The automations are in `ha/shop_alarm.yaml.j2` (one HA package: the two helpers 
 * append that file to `/opt/homeassistant/automations.yaml` on opus and reload **Developer Tools → YAML → Reload automations**, or
 * paste each automation separately into **Settings → Automations → Create automation → Edit in YAML**.
 
-Both use the current entity id `alarm_control_panel.werkstatt` and the two IDs above. The disarm automation is skipped when the panel is already `disarmed` (otherwise DISARM would re-run the lights/power/radio sequence); the arm automation is skipped unless the panel is `disarmed` (the state machine refuses ARM_AWAY from any other state).
+Both use the current entity id `alarm_control_panel.werkstatt` and the two IDs above. The disarm automation is skipped when the panel is already `disarmed` (otherwise DISARM would re-run the lights/power/radio sequence); the arm automation is skipped unless the panel is `disarmed` (the [state machine](../README.md#state-machine) refuses ARM_AWAY from any other state).
 
 ### 4. Scan on the iPhone
 
