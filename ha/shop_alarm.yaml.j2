@@ -40,8 +40,15 @@
 #
 # Fault reasons on werkstatt/alarm/fault (oldest active fault, retained JSON):
 #   preconditions (Arming refused), profile_mismatch, bridge_down,
-#   sensor_offline, frigate_loss (silent by design - only the 30 s escalation
-#   to triggered pushes; handled by the triggered automation below).
+#   sensor_offline, keypad_offline, frigate_loss (silent by design - only the
+#   30 s escalation to triggered pushes; handled by the triggered automation
+#   below).
+#
+# Keypad PIN entry (ADR 0003): denied and locked come from the keypad audit
+# event; offline comes from the reader availability topic, because the retained
+# alarm/fault topic carries only the oldest active fault and can hide a
+# keypad_offline behind an older fault. All three use one notification tag so
+# repeats replace instead of stack.
 #
 # Deployment values (rendered by the infra play):
 #   [[ shop_alarm_ha_critical_notify_service ]]  critical push service
@@ -184,6 +191,83 @@ automation:
           # Mapping-guard: renders reason|since for real JSON payloads and a
           # harmless "|" when the test/preview trigger has no payload_json.
           value: "{{ (trigger.payload_json.reason if trigger.payload_json is mapping else '') ~ '|' ~ (trigger.payload_json.since if trigger.payload_json is mapping else '') }}"
+
+  # Keypad attempts are audited as type=keypad with details.result. A denied
+  # attempt is a *critical* push (someone is trying PINs at the door); the
+  # lockout notice is routine. Both share the werkstatt-keypad tag so a burst of
+  # wrong PINs replaces instead of stacking.
+  - id: werkstatt_alarm_keypad_denied_notify
+    alias: "Werkstatt Alarm: keypad PIN denied push"
+    trigger:
+      - platform: mqtt
+        topic: werkstatt/alarm/events
+    condition:
+      - condition: template
+        value_template: >-
+          {{ trigger.payload_json.type | default('') == 'keypad'
+             and trigger.payload_json.details.result | default('') == 'denied' }}
+    action:
+      - action: [[ shop_alarm_ha_critical_notify_service ]]
+        continue_on_error: true
+        data:
+          title: "Werkstatt Alarm"
+          message: >-
+            Wrong keypad PIN while {{ trigger.payload_json.state }} ({{ trigger.payload_json.details.failures }} failed attempt(s)).
+
+            Live: [[ shop_alarm_ha_frigate_url ]]/#werkstatt
+          data:
+            push:
+              sound:
+                name: default
+                critical: 1
+                volume: 1.0
+            tag: werkstatt-keypad
+            group: werkstatt-keypad
+
+  - id: werkstatt_alarm_keypad_locked_notify
+    alias: "Werkstatt Alarm: keypad locked push"
+    trigger:
+      - platform: mqtt
+        topic: werkstatt/alarm/events
+    condition:
+      - condition: template
+        value_template: >-
+          {{ trigger.payload_json.type | default('') == 'keypad'
+             and trigger.payload_json.details.result | default('') == 'locked' }}
+    action:
+      - action: notify.send_message
+        continue_on_error: true
+        target:
+          entity_id: [[ shop_alarm_ha_routine_notify_entity ]]
+        data:
+          title: "Werkstatt Alarm"
+          message: >-
+            Keypad locked after repeated wrong PINs; state {{ trigger.payload_json.state }}.
+
+            Live: [[ shop_alarm_ha_frigate_url ]]/#werkstatt
+
+  # Offline comes from the availability topic, not the fault topic: the retained
+  # alarm/fault only carries the oldest fault and can hide keypad_offline.
+  - id: werkstatt_alarm_keypad_offline_notify
+    alias: "Werkstatt Alarm: keypad reader offline push"
+    trigger:
+      - platform: mqtt
+        topic: werkstatt/keypad/available
+        payload: offline
+    action:
+      - action: [[ shop_alarm_ha_critical_notify_service ]]
+        continue_on_error: true
+        data:
+          title: "Werkstatt Alarm"
+          message: "The keypad reader is offline; the local keypad disarm path is unavailable."
+          data:
+            push:
+              sound:
+                name: default
+                critical: 1
+                volume: 1.0
+            tag: werkstatt-keypad
+            group: werkstatt-keypad
 
   - id: werkstatt_alarm_ack_mute
     alias: "Werkstatt Alarm: ACK silences repeats, resolve unmutes"

@@ -12,22 +12,30 @@ type recorder struct {
 	states    []Data
 	faults    [][]byte
 	events    []string
+	eventData []map[string]string
 	flashes   []bool
 	attrs     []Attributes
 	armSeq    int
 	disarmSeq int
 	verify    int
+	keypadRes []string // "result|state|action" per attempt
 }
 
-func (r *recorder) Publish(string, []byte, byte, bool)     {}
-func (r *recorder) StateChanged(d Data)                    { r.states = append(r.states, d) }
-func (r *recorder) FaultChanged(p []byte)                  { r.faults = append(r.faults, p) }
-func (r *recorder) Event(kind string, _ map[string]string) { r.events = append(r.events, kind) }
-func (r *recorder) Attributes(a Attributes)                { r.attrs = append(r.attrs, a) }
-func (r *recorder) Flash(on bool)                          { r.flashes = append(r.flashes, on) }
-func (r *recorder) ArmSequence()                           { r.armSeq++ }
-func (r *recorder) DisarmSequence()                        { r.disarmSeq++ }
-func (r *recorder) VerifyProfile()                         { r.verify++ }
+func (r *recorder) Publish(string, []byte, byte, bool) {}
+func (r *recorder) StateChanged(d Data)                { r.states = append(r.states, d) }
+func (r *recorder) FaultChanged(p []byte)              { r.faults = append(r.faults, p) }
+func (r *recorder) Event(kind string, details map[string]string) {
+	r.events = append(r.events, kind)
+	r.eventData = append(r.eventData, details)
+}
+func (r *recorder) Attributes(a Attributes) { r.attrs = append(r.attrs, a) }
+func (r *recorder) Flash(on bool)           { r.flashes = append(r.flashes, on) }
+func (r *recorder) ArmSequence()            { r.armSeq++ }
+func (r *recorder) DisarmSequence()         { r.disarmSeq++ }
+func (r *recorder) VerifyProfile()          { r.verify++ }
+func (r *recorder) KeypadResult(result, state, action string) {
+	r.keypadRes = append(r.keypadRes, result+"|"+state+"|"+action)
+}
 
 func testClock(start time.Time) (func() time.Time, *time.Time) {
 	t := start
@@ -614,5 +622,253 @@ func TestInitialStateEvidence(t *testing.T) {
 	}
 	if got := c.InitialState(true); got != StateArmedAway {
 		t.Fatalf("armed evidence -> %s, want armed_away", got)
+	}
+}
+
+// ---- keypad PIN entry (ADR 0003) -----------------------------------------
+
+func testKeypadCore(into *recorder) (*Core, *time.Time) {
+	cfg := config.Config{
+		ExitDelay:              60 * time.Second,
+		DoorEscalation:         60 * time.Second,
+		EntryDelay:             30 * time.Second,
+		PreArmSweep:            60 * time.Second,
+		SupervisionBridgeDelay: 5 * time.Minute,
+		FrigateCameraName:      "werkstatt",
+		KeypadEnabled:          true,
+		KeypadPIN:              "123456",
+		KeypadLockoutAfter:     3,
+		KeypadLockout:          60 * time.Second,
+		KeypadLockoutHardAfter: 6,
+		KeypadLockoutHard:      5 * time.Minute,
+	}
+	now, clock := testClock(time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC))
+	return NewCore(cfg, into, now), clock
+}
+
+// armAwayBaseline arms the alarm and closes the door, leaving it armed_away.
+func armAwayBaseline(c *Core) {
+	armedBaseline(c)
+	c.Command(CmdArmAway)
+	c.Door(false)
+}
+
+func lastKeypadEvent(r *recorder) map[string]string {
+	for i := len(r.events) - 1; i >= 0; i-- {
+		if r.events[i] == "keypad" {
+			return r.eventData[i]
+		}
+	}
+	return nil
+}
+
+func TestKeypadCorrectPINDisarms(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+	armAwayBaseline(c)
+
+	c.Keypad(KeypadAttempt{PIN: "123456", Device: "pi5", Action: KeypadActionDisarm})
+
+	d := c.Snapshot()
+	if d.State != StateDisarmed {
+		t.Fatalf("state = %s, want disarmed", d.State)
+	}
+	if r.disarmSeq != 1 {
+		t.Fatalf("DisarmSequence called %d times, want 1", r.disarmSeq)
+	}
+	if got := lastKeypadEvent(r); got == nil || got["result"] != KeypadResultOK {
+		t.Fatalf("keypad event = %v, want result ok", got)
+	}
+	if got := r.keypadRes; len(got) != 1 || got[0] != "ok|disarmed|disarm" {
+		t.Fatalf("keypad result = %v, want [ok|disarmed|disarm]", got)
+	}
+	if !hasEvent(r, "transition") {
+		t.Fatal("missing transition event")
+	}
+}
+
+func TestKeypadCorrectPINClearsEntryDeadline(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+	armAwayBaseline(c)
+	c.Door(true) // pending with a 30s entry deadline
+	if !HasDeadline(c.Snapshot().EntryDeadline) {
+		t.Fatal("entry deadline not set entering pending")
+	}
+
+	c.Keypad(KeypadAttempt{PIN: "123456", Action: KeypadActionDisarm})
+
+	d := c.Snapshot()
+	if d.State != StateDisarmed {
+		t.Fatalf("state = %s, want disarmed", d.State)
+	}
+	if HasDeadline(d.EntryDeadline) {
+		t.Fatal("entry deadline still set after keypad disarm")
+	}
+}
+
+func TestKeypadWrongPINDeniedWhileArmed(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+	armAwayBaseline(c)
+
+	c.Keypad(KeypadAttempt{PIN: "000000", Action: KeypadActionDisarm})
+
+	if got := c.Snapshot().State; got != StateArmedAway {
+		t.Fatalf("state = %s, want armed_away (wrong PIN must not disarm)", got)
+	}
+	if r.disarmSeq != 0 {
+		t.Fatalf("DisarmSequence called %d times, want 0", r.disarmSeq)
+	}
+	if c.keypadFailures != 1 {
+		t.Fatalf("failures = %d, want 1", c.keypadFailures)
+	}
+	if got := lastKeypadEvent(r); got == nil || got["result"] != KeypadResultDenied || got["failures"] != "1" {
+		t.Fatalf("keypad event = %v, want denied with failures 1", got)
+	}
+	if got := r.keypadRes; len(got) != 1 || got[0] != "denied|armed_away|disarm" {
+		t.Fatalf("keypad result = %v", got)
+	}
+}
+
+func TestKeypadDisarmedIsIgnoredEvenForWrongPIN(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+
+	// The alarm is disarmed: no comparison, no failures, no actors. A wrong
+	// PIN and the correct one must both look identical (no PIN oracle).
+	c.Keypad(KeypadAttempt{PIN: "000000", Action: KeypadActionDisarm})
+	c.Keypad(KeypadAttempt{PIN: "123456", Action: KeypadActionDisarm})
+
+	if c.keypadFailures != 0 {
+		t.Fatalf("failures = %d, want 0", c.keypadFailures)
+	}
+	if r.disarmSeq != 0 {
+		t.Fatalf("DisarmSequence called %d times, want 0", r.disarmSeq)
+	}
+	if got := r.keypadRes; len(got) != 2 || got[0] != "ignored|disarmed|disarm" || got[1] != "ignored|disarmed|disarm" {
+		t.Fatalf("keypad results = %v, want both ignored", got)
+	}
+}
+
+func TestKeypadInvalidActionRejected(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+	armAwayBaseline(c)
+
+	c.Keypad(KeypadAttempt{PIN: "123456"})                // missing action
+	c.Keypad(KeypadAttempt{PIN: "123456", Action: "arm"}) // unsupported action
+
+	if got := c.Snapshot().State; got != StateArmedAway {
+		t.Fatalf("state = %s, want armed_away", got)
+	}
+	if r.disarmSeq != 0 {
+		t.Fatalf("DisarmSequence called %d times, want 0", r.disarmSeq)
+	}
+	if c.keypadFailures != 0 {
+		t.Fatalf("failures = %d, want 0 (invalid must not count)", c.keypadFailures)
+	}
+	if got := r.keypadRes; len(got) != 2 || got[0] != "invalid|armed_away|" || got[1] != "invalid|armed_away|arm" {
+		t.Fatalf("keypad results = %v", got)
+	}
+}
+
+func TestKeypadLockoutAfterThreshold(t *testing.T) {
+	r := &recorder{}
+	c, clock := testKeypadCore(r)
+	armAwayBaseline(c)
+
+	for i := 0; i < 3; i++ {
+		c.Keypad(KeypadAttempt{PIN: "000000", Action: KeypadActionDisarm})
+	}
+	if c.keypadFailures != 3 {
+		t.Fatalf("failures = %d, want 3", c.keypadFailures)
+	}
+
+	// The next attempt is refused without a comparison, even with the right PIN.
+	c.Keypad(KeypadAttempt{PIN: "123456", Action: KeypadActionDisarm})
+	if got := c.Snapshot().State; got != StateArmedAway {
+		t.Fatalf("state = %s, want armed_away while locked", got)
+	}
+	if got := r.keypadRes; got[len(got)-1] != "locked|armed_away|disarm" {
+		t.Fatalf("last result = %q, want locked", got[len(got)-1])
+	}
+
+	// After the soft lockout expires a wrong PIN is denied again.
+	*clock = clock.Add(61 * time.Second)
+	c.Keypad(KeypadAttempt{PIN: "000000", Action: KeypadActionDisarm})
+	if got := r.keypadRes; got[len(got)-1] != "denied|armed_away|disarm" {
+		t.Fatalf("after soft lockout: last result = %q, want denied", got[len(got)-1])
+	}
+}
+
+func TestKeypadHardLockout(t *testing.T) {
+	r := &recorder{}
+	c, clock := testKeypadCore(r)
+	armAwayBaseline(c)
+
+	for i := 0; i < 6; i++ {
+		c.Keypad(KeypadAttempt{PIN: "000000", Action: KeypadActionDisarm})
+		*clock = clock.Add(61 * time.Second) // clear any soft lockout between failures
+	}
+	if c.keypadFailures != 6 {
+		t.Fatalf("failures = %d, want 6", c.keypadFailures)
+	}
+
+	// The hard lockout lasts five minutes; one minute later it still holds.
+	c.Keypad(KeypadAttempt{PIN: "123456", Action: KeypadActionDisarm})
+	if got := r.keypadRes; got[len(got)-1] != "locked|armed_away|disarm" {
+		t.Fatalf("last result = %q, want locked", got[len(got)-1])
+	}
+	if got := c.Snapshot().State; got != StateArmedAway {
+		t.Fatalf("state = %s, want armed_away", got)
+	}
+
+	*clock = clock.Add(5 * time.Minute)
+	c.Keypad(KeypadAttempt{PIN: "123456", Action: KeypadActionDisarm})
+	if got := c.Snapshot().State; got != StateDisarmed {
+		t.Fatalf("state = %s, want disarmed after hard lockout expiry", got)
+	}
+}
+
+func TestKeypadSuccessResetsFailures(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+	armAwayBaseline(c)
+
+	c.Keypad(KeypadAttempt{PIN: "000000", Action: KeypadActionDisarm})
+	c.Keypad(KeypadAttempt{PIN: "000000", Action: KeypadActionDisarm})
+	c.Keypad(KeypadAttempt{PIN: "123456", Action: KeypadActionDisarm})
+	if c.keypadFailures != 0 {
+		t.Fatalf("failures = %d, want 0 after success", c.keypadFailures)
+	}
+}
+
+func TestKeypadDisabledIgnoresAttempts(t *testing.T) {
+	r := &recorder{}
+	cfg := config.Config{KeypadEnabled: false}
+	c := NewCore(cfg, r, nil)
+
+	c.Keypad(KeypadAttempt{PIN: "123456", Action: KeypadActionDisarm})
+
+	if len(r.events) != 0 || len(r.keypadRes) != 0 {
+		t.Fatalf("events = %v results = %v, want none when disabled", r.events, r.keypadRes)
+	}
+}
+
+func TestKeypadAvailabilityAttribute(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+
+	if got := c.keypadAttribute(); got != "unknown" {
+		t.Fatalf("initial keypad attribute = %q, want unknown", got)
+	}
+	c.KeypadAvailable(true)
+	if got := lastAttrs(r); got.Keypad != "online" {
+		t.Fatalf("keypad attribute = %q, want online", got.Keypad)
+	}
+	c.KeypadAvailable(false)
+	if got := lastAttrs(r); got.Keypad != "offline" {
+		t.Fatalf("keypad attribute = %q, want offline", got.Keypad)
 	}
 }

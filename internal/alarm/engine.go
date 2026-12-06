@@ -24,6 +24,9 @@ type topics struct {
 	attributes string
 	cmdPrefix  string // <root>/pir/# wildcard root
 	audio      string // Frigate audio wildcard
+	keypadIn   string // reader -> opus completed attempt
+	keypadOut  string // opus -> reader attempt result
+	keypadLWT  string // reader retained availability
 }
 
 // Engine wires the alarm Core to MQTT: subscriptions, retained publishes,
@@ -53,6 +56,8 @@ type Engine struct {
 	stateFileExists  bool
 	profileState     string
 	lastState        State
+
+	keypadOfflineTimer *time.Timer
 }
 
 // NewEngine builds the engine; an existing state file is loaded up front.
@@ -72,6 +77,9 @@ func NewEngine(cfg config.Config, client mqtt.Client, core *Core, m *metrics.Rec
 			attributes: cfg.TopicRoot + "/alarm/attributes",
 			cmdPrefix:  cfg.TopicRoot,
 			audio:      cfg.FrigateAudioTopicPrefix,
+			keypadIn:   cfg.KeypadTopic,
+			keypadOut:  cfg.KeypadResultTopic,
+			keypadLWT:  cfg.KeypadAvailableTopic,
 		},
 	}
 	if d, err := LoadState(cfg.StateFile); err == nil {
@@ -141,6 +149,18 @@ func (e *Engine) subscribe() {
 			topic string
 			qos   byte
 		}{pattern, 0})
+	}
+	if e.cfg.KeypadEnabled {
+		subs = append(subs,
+			struct {
+				topic string
+				qos   byte
+			}{e.t.keypadIn, 1},
+			struct {
+				topic string
+				qos   byte
+			}{e.t.keypadLWT, 1},
+		)
 	}
 	for _, s := range subs {
 		tok := e.client.Subscribe(s.topic, s.qos, e.onMessage)
@@ -277,6 +297,24 @@ func (e *Engine) Attributes(a Attributes) {
 		return
 	}
 	e.Publish(e.t.attributes, b, 0, true)
+}
+
+// KeypadResult publishes one attempt outcome on the keypad result topic. It is
+// not retained: the reader only needs the live feedback for its LED.
+func (e *Engine) KeypadResult(result, state, action string) {
+	if !e.isReady() {
+		return
+	}
+	b, err := json.Marshal(map[string]string{
+		"result": result,
+		"state":  state,
+		"action": action,
+	})
+	if err != nil {
+		slog.Error("keypad result marshal failed", "error", err)
+		return
+	}
+	e.Publish(e.t.keypadOut, b, 1, false)
 }
 
 func (e *Engine) Flash(on bool) {
@@ -585,7 +623,13 @@ func (e *Engine) onMessage(_ mqtt.Client, msg mqtt.Message) {
 		e.core.BridgeState(payload == "1")
 		e.metrics.SetBridge(payload == "1")
 		e.supervision()
-	case strings.HasPrefix(topic, e.cfg.FrigateAudioTopicPrefix):
+	case e.cfg.KeypadEnabled && topic == e.t.keypadIn:
+		e.handleKeypad(payload)
+	case e.cfg.KeypadEnabled && topic == e.t.keypadLWT:
+		e.handleKeypadAvailable(payload)
+	// The audio subscription is a wildcard: keep it after the exact-topic
+	// cases so an empty prefix in tests cannot swallow them.
+	case e.cfg.FrigateAudioTopicPrefix != "" && strings.HasPrefix(topic, e.cfg.FrigateAudioTopicPrefix):
 		label := strings.TrimPrefix(topic, strings.TrimSuffix(e.cfg.FrigateAudioTopicPrefix, "#"))
 		e.core.Audio(strings.Trim(label, "/"), payload == "ON")
 	default:
@@ -593,6 +637,56 @@ func (e *Engine) onMessage(_ mqtt.Client, msg mqtt.Message) {
 			e.core.SensorAvailable(topic, payload == "online")
 		}
 	}
+}
+
+// handleKeypad decodes one completed attempt and hands it to the core policy.
+// A malformed message is treated as a missing action (invalid) rather than
+// dropped, so a broken reader is visible in the audit stream. The payload is
+// never logged: it carries the PIN.
+func (e *Engine) handleKeypad(payload string) {
+	// Before bootstrap the machine has no settled state and its side effects
+	// are dropped; ignore the attempt rather than changing state invisibly.
+	if !e.isReady() {
+		return
+	}
+	var a KeypadAttempt
+	if err := json.Unmarshal([]byte(payload), &a); err != nil {
+		slog.Warn("unparsable keypad input", "error", err)
+		e.core.Keypad(KeypadAttempt{})
+		return
+	}
+	e.core.Keypad(a)
+}
+
+// handleKeypadAvailable records the reader's availability and raises the
+// keypad_offline fault only after a grace period, so a normal restart does not
+// page anyone. The fault is raised in every alarm state: the signal exists to
+// discover a broken local disarm path before it is needed.
+func (e *Engine) handleKeypadAvailable(payload string) {
+	online := strings.EqualFold(payload, "online")
+	e.core.KeypadAvailable(online) // publishes the attributes (locks core, not engine)
+
+	if online {
+		e.mu.Lock()
+		if e.keypadOfflineTimer != nil {
+			e.keypadOfflineTimer.Stop()
+			e.keypadOfflineTimer = nil
+		}
+		e.mu.Unlock()
+		e.core.ClearFault("keypad_offline")
+		return
+	}
+
+	e.mu.Lock()
+	if e.keypadOfflineTimer != nil {
+		e.mu.Unlock()
+		return
+	}
+	grace := e.cfg.KeypadOfflineGrace
+	e.keypadOfflineTimer = time.AfterFunc(grace, func() {
+		e.core.SetFault("keypad_offline", nil)
+	})
+	e.mu.Unlock()
 }
 
 // reVerify runs a verification step right after an authoritative switch

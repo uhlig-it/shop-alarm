@@ -79,6 +79,9 @@ type Attributes struct {
 	// published so Home Assistant can label the push: a door entry_delay cannot
 	// be told from the other attributes once the door has closed again.
 	Trigger string `json:"trigger,omitempty"`
+	// Keypad is the keypad reader's availability (online, offline, unknown),
+	// published so a broken local disarm path is visible in Home Assistant.
+	Keypad string `json:"keypad,omitempty"`
 }
 
 // Sink receives the side effects of state transitions. Implementations must
@@ -103,6 +106,8 @@ type Sink interface {
 	// VerifyProfile re-publishes the desired Frigate profile and verifies
 	// the authoritative detect/recordings switch states against it.
 	VerifyProfile()
+	// KeypadResult publishes one attempt outcome on the keypad result topic.
+	KeypadResult(result, state, action string)
 }
 
 // Core is the alarm state machine. All methods are safe for concurrent use;
@@ -141,6 +146,13 @@ type Core struct {
 
 	faults map[string]Fault
 	acked  bool
+
+	// Keypad PIN entry (ADR 0003): reader availability plus the memory-only
+	// failure counter and lockout deadline. None of it is persisted, so a
+	// restart or a PIN rotation clears any active lockout.
+	keypadAvailable   string // "", "online", "offline"
+	keypadFailures    int
+	keypadLockedUntil time.Time
 }
 
 // NewCore returns the state machine. now is injectable for tests.
@@ -290,6 +302,7 @@ func (c *Core) attributesLocked() Attributes {
 		Profile:  c.desiredProfile(),
 		ReviewID: c.lastReviewID,
 		Trigger:  c.triggerSource,
+		Keypad:   c.keypadAttribute(),
 		PIRs:     map[string]bool{},
 		Audio:    map[string]bool{},
 		Faults:   make([]Fault, 0, len(c.faults)),
