@@ -7,7 +7,7 @@ tool (
 	golang.org/x/vuln/cmd/govulncheck
 )
 
-require github.com/eclipse/paho.mqtt.golang v1.5.1
+require github.com/eclipse/paho.mqtt.golang v1.5.2
 
 require (
 	cloud.google.com/go v0.123.0 // indirect
