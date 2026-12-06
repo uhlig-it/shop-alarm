@@ -66,6 +66,7 @@ func (c *fakeClient) SubscribeMultiple(filters map[string]byte, cb mqtt.MessageH
 }
 func (c *fakeClient) Unsubscribe(topics ...string) mqtt.Token { return fakeToken{} }
 func (c *fakeClient) AddRoute(string, mqtt.MessageHandler)    {}
+func (c *fakeClient) DeleteRoute(string)                      {}
 
 type fakeMessage struct {
 	topic   string
