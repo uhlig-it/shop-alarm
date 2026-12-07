@@ -502,3 +502,143 @@ func TestPersonReviewFromFrigatePayloadTriggers(t *testing.T) {
 		t.Fatalf("review_id = %q, want 1727.1-abc", attrs.ReviewID)
 	}
 }
+
+// ---- keypad wiring (ADR 0003) --------------------------------------------
+
+func newKeypadTestEngine(t *testing.T, grace time.Duration) (*Engine, *fakeClient) {
+	t.Helper()
+	cfg := testEngineConfig(t)
+	cfg.StateFile = t.TempDir() + "/state.json"
+	cfg.KeypadEnabled = true
+	cfg.KeypadPIN = "123456"
+	cfg.KeypadTopic = "werkstatt/keypad/input"
+	cfg.KeypadResultTopic = "werkstatt/keypad/result"
+	cfg.KeypadAvailableTopic = "werkstatt/keypad/available"
+	cfg.KeypadLockoutAfter = 3
+	cfg.KeypadLockout = 60 * time.Second
+	cfg.KeypadLockoutHardAfter = 6
+	cfg.KeypadLockoutHard = 5 * time.Minute
+	cfg.KeypadOfflineGrace = grace
+	client := newFakeClient()
+	core := NewCore(cfg, nil, nil)
+	e := NewEngine(cfg, client, core, metrics.NewRecorder())
+	core.SetSink(e)
+	return e, client
+}
+
+// armKeypadEngine drives a fresh engine to armed_away.
+func armKeypadEngine(t *testing.T, e *Engine, client *fakeClient) {
+	t.Helper()
+	e.Start()
+	client.deliver("frigate/available", "online")
+	client.deliver("frigate/werkstatt/detect/state", "OFF")
+	client.deliver("frigate/werkstatt/recordings/state", "OFF")
+	client.deliver("werkstatt/door", "closed")
+	client.deliver("$SYS/broker/connection/shop.shop/state", "1")
+	waitFor(t, time.Second, func() bool { return client.pubCount("frigate/profile/set") > 0 }, "bootstrap")
+	client.deliver("werkstatt/alarm/cmnd", "ARM_AWAY")
+	client.deliver("werkstatt/door", "closed")
+	waitFor(t, time.Second, func() bool {
+		pubs := client.pubsOn("werkstatt/alarm/state")
+		return len(pubs) > 0 && pubs[len(pubs)-1].payload == "armed_away"
+	}, "armed_away")
+}
+
+func TestKeypadInputDisarmsAndPublishesResult(t *testing.T) {
+	e, client := newKeypadTestEngine(t, time.Second)
+	armKeypadEngine(t, e, client)
+
+	client.deliver("werkstatt/keypad/input", `{"pin":"123456","device":"pi5","action":"disarm"}`)
+
+	waitFor(t, time.Second, func() bool { return client.pubCount("werkstatt/keypad/result") > 0 }, "keypad result")
+	var res map[string]string
+	if err := json.Unmarshal([]byte(client.pubsOn("werkstatt/keypad/result")[0].payload), &res); err != nil {
+		t.Fatalf("result not JSON: %v", err)
+	}
+	if res["result"] != "ok" || res["state"] != "disarmed" || res["action"] != "disarm" {
+		t.Fatalf("result = %v, want ok/disarmed/disarm", res)
+	}
+	waitFor(t, time.Second, func() bool {
+		pubs := client.pubsOn("werkstatt/alarm/state")
+		return len(pubs) > 0 && pubs[len(pubs)-1].payload == "disarmed"
+	}, "disarmed publish")
+}
+
+func TestKeypadWrongPINStaysArmed(t *testing.T) {
+	e, client := newKeypadTestEngine(t, time.Second)
+	armKeypadEngine(t, e, client)
+
+	client.deliver("werkstatt/keypad/input", `{"pin":"000000","action":"disarm"}`)
+
+	waitFor(t, time.Second, func() bool { return client.pubCount("werkstatt/keypad/result") > 0 }, "keypad result")
+	var res map[string]string
+	if err := json.Unmarshal([]byte(client.pubsOn("werkstatt/keypad/result")[0].payload), &res); err != nil {
+		t.Fatalf("result not JSON: %v", err)
+	}
+	if res["result"] != "denied" || res["state"] != "armed_away" {
+		t.Fatalf("result = %v, want denied/armed_away", res)
+	}
+	pubs := client.pubsOn("werkstatt/alarm/state")
+	if pubs[len(pubs)-1].payload != "armed_away" {
+		t.Fatalf("state = %q, want armed_away", pubs[len(pubs)-1].payload)
+	}
+}
+
+func TestKeypadMalformedInputIsInvalid(t *testing.T) {
+	e, client := newKeypadTestEngine(t, time.Second)
+	armKeypadEngine(t, e, client)
+
+	client.deliver("werkstatt/keypad/input", `{not json`)
+
+	waitFor(t, time.Second, func() bool { return client.pubCount("werkstatt/keypad/result") > 0 }, "keypad result")
+	var res map[string]string
+	if err := json.Unmarshal([]byte(client.pubsOn("werkstatt/keypad/result")[0].payload), &res); err != nil {
+		t.Fatalf("result not JSON: %v", err)
+	}
+	if res["result"] != "invalid" {
+		t.Fatalf("result = %v, want invalid", res)
+	}
+}
+
+func TestKeypadOfflineFaultAfterGraceAndClear(t *testing.T) {
+	e, client := newKeypadTestEngine(t, 10*time.Millisecond)
+	e.Start()
+	// Bootstrap to become ready (a fresh boot with no evidence is disarmed).
+	waitFor(t, time.Second, func() bool { return client.pubCount("frigate/profile/set") > 0 }, "bootstrap")
+
+	client.deliver("werkstatt/keypad/available", "offline")
+	waitFor(t, time.Second, func() bool {
+		return strings.Contains(lastFaultPayload(client), "keypad_offline")
+	}, "keypad_offline fault")
+
+	// The attribute follows the availability topic.
+	attrs := client.pubsOn("werkstatt/alarm/attributes")
+	var a struct {
+		Keypad string `json:"keypad"`
+	}
+	if err := json.Unmarshal([]byte(attrs[len(attrs)-1].payload), &a); err != nil {
+		t.Fatalf("attributes not JSON: %v", err)
+	}
+	if a.Keypad != "offline" {
+		t.Fatalf("keypad attribute = %q, want offline", a.Keypad)
+	}
+
+	client.deliver("werkstatt/keypad/available", "online")
+	waitFor(t, time.Second, func() bool {
+		pubs := client.pubsOn("werkstatt/alarm/fault")
+		return len(pubs) > 0 && pubs[len(pubs)-1].payload == ""
+	}, "fault cleared")
+}
+
+func TestKeypadUnsubscribedWhenDisabled(t *testing.T) {
+	e, client, _ := newTestEngine(t) // keypad disabled
+	e.Start()
+	waitFor(t, time.Second, func() bool { return client.pubCount("frigate/profile/set") > 0 }, "bootstrap")
+
+	client.deliver("werkstatt/keypad/input", `{"pin":"123456","action":"disarm"}`)
+	// Nothing should be published on the result topic; give it a moment.
+	time.Sleep(20 * time.Millisecond)
+	if n := client.pubCount("werkstatt/keypad/result"); n != 0 {
+		t.Fatalf("result published %d times with keypad disabled, want 0", n)
+	}
+}

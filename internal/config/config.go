@@ -46,6 +46,19 @@ type Config struct {
 	RadioTopic  string // radio / SwitchBot command topic
 	Blink1Topic string // blink(1) RGB LED command topic
 
+	// Keypad PIN entry (ADR 0003). The keypad reader on the untrusted shop Pi
+	// only forwards completed attempts; the PIN is compared here on opus.
+	KeypadEnabled          bool
+	KeypadPIN              string // never logged; digits only, at least six
+	KeypadTopic            string // reader -> opus, completed attempt JSON
+	KeypadResultTopic      string // opus -> reader, per-attempt result JSON
+	KeypadAvailableTopic   string // reader -> opus, retained online/offline
+	KeypadLockoutAfter     int    // failures before the first lockout
+	KeypadLockout          time.Duration
+	KeypadLockoutHardAfter int // failures before the long lockout
+	KeypadLockoutHard      time.Duration
+	KeypadOfflineGrace     time.Duration // offline -> keypad_offline fault grace
+
 	// Timing
 	ExitDelay              time.Duration // arm -> door-closed-or-arm deadline
 	DoorEscalation         time.Duration // additional delay with the door still open -> triggered
@@ -122,6 +135,12 @@ func Load() (Config, error) {
 		RadioTopic:  env("RADIO_TOPIC", root+"/radio/cmnd"),
 		Blink1Topic: env("BLINK1_TOPIC", root+"/blink1/cmnd"),
 
+		KeypadEnabled:        boolEnv("KEYPAD_ENABLED"),
+		KeypadPIN:            os.Getenv("KEYPAD_PIN"),
+		KeypadTopic:          env("KEYPAD_TOPIC", root+"/keypad/input"),
+		KeypadResultTopic:    env("KEYPAD_RESULT_TOPIC", root+"/keypad/result"),
+		KeypadAvailableTopic: env("KEYPAD_AVAILABLE_TOPIC", root+"/keypad/available"),
+
 		StateFile: env("STATE_FILE", "/var/lib/shop-alarm/state.json"),
 
 		FrigateAPIURL:  os.Getenv("FRIGATE_API_URL"),
@@ -171,8 +190,43 @@ func Load() (Config, error) {
 	if cfg.StatsFailThreshold, err = intEnv("STATS_FAIL_THRESHOLD", 3); err != nil {
 		return Config{}, err
 	}
+	if cfg.KeypadLockoutAfter, err = intEnv("KEYPAD_LOCKOUT_AFTER", 3); err != nil {
+		return Config{}, err
+	}
+	if cfg.KeypadLockout, err = dur("KEYPAD_LOCKOUT", 60*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.KeypadLockoutHardAfter, err = intEnv("KEYPAD_LOCKOUT_HARD_AFTER", 6); err != nil {
+		return Config{}, err
+	}
+	if cfg.KeypadLockoutHard, err = dur("KEYPAD_LOCKOUT_HARD", 5*time.Minute); err != nil {
+		return Config{}, err
+	}
+	if cfg.KeypadOfflineGrace, err = dur("KEYPAD_OFFLINE_GRACE", 60*time.Second); err != nil {
+		return Config{}, err
+	}
+
+	if cfg.KeypadEnabled {
+		if err := validateKeypadPIN(cfg.KeypadPIN); err != nil {
+			return Config{}, err
+		}
+	}
 
 	return cfg, nil
+}
+
+// validateKeypadPIN rejects a missing or weak PIN when the keypad is enabled.
+// The error never includes the value, so a startup failure cannot leak it.
+func validateKeypadPIN(pin string) error {
+	if len(pin) < 6 {
+		return fmt.Errorf("KEYPAD_PIN: must be at least six digits when KEYPAD_ENABLED is true")
+	}
+	for _, r := range pin {
+		if r < '0' || r > '9' {
+			return fmt.Errorf("KEYPAD_PIN: digits only")
+		}
+	}
+	return nil
 }
 
 func env(name, def string) string {
