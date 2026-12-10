@@ -40,6 +40,11 @@ VictoriaMetrics single-node on soda, managed by `uhlig-it/infrastructure` (`role
 | `werkstatt_reconnects_total`, `werkstatt_stalls_total` | Frigate `/api/stats` (optional fields) | counters for trend/fault detection |
 | `werkstatt_frigate_api_reachable` 1/0 | stats poller failure threshold | Frigate API reachable; input to the camera-loss rule |
 | `werkstatt_alarm_state{state=…}` 1/0 | `werkstatt/alarm/state` | active state: `disarmed`, `arming`, `armed_away`, `pending`, `triggered` |
+| `werkstatt_keypad_available` 1/0 | `werkstatt/keypad/available` (retained LWT) | keypad reader online; the local disarm path is usable |
+| `werkstatt_keypad_attempts_total{result}` | keypad audit events | attempts by result (`ok`, `denied`, `locked`, `ignored`, `invalid`); `ignored` increments while disarmed, so it answers "does the reader work" without changing state |
+| `werkstatt_alarm_transitions_total{to,source}` | alarm audit transitions | transitions by destination and source; `{to="disarmed",source="keypad"}` separates a keypad disarm from a command disarm; transitions with no recorded source use `source="unspecified"` |
+
+Every audit event (transition, trigger, command, keypad, fault, supervision) is also written to standard output as an `audit event` line with `type`, `state` and `details`, so `docker logs shop-alarm` is the post-hoc timeline. Keypad details carry `result`, `state`, `failures` and `device`, never the PIN.
 
 Unknown values are omitted rather than reported as zero, so dashboard panels show "no data" (gray) instead of a false red. The optional `/api/stats` fields (`connection_quality`, `reconnects`, `stalls`) are parsed defensively (numbers or numeric strings; a dead camera reporting `"N/A"` yields nil, never a parse failure) — `STATS_FAIL_THRESHOLD` (default 3) consecutive transport-level failures flip `werkstatt_frigate_api_reachable` and feed the camera-loss rule. The env-sensors metric names (`env_temperature_celsius{topic=…}`, `env_humidity_percent`, `env_illuminance_lux`) and mosquitto-exporter names (`mosquitto_clients_connected`, `mosquitto_messages_received_total`) are assumed and to be confirmed; adjust the dashboard queries once verified.
 

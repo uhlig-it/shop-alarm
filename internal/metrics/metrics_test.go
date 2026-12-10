@@ -75,6 +75,9 @@ func TestRenderUnknownOmitted(t *testing.T) {
 		"werkstatt_profile_active",
 		"werkstatt_device_up",
 		"werkstatt_camera_fps",
+		"werkstatt_keypad_available",
+		"werkstatt_keypad_attempts_total",
+		"werkstatt_alarm_transitions_total",
 	} {
 		if strings.Contains(out, absent) {
 			t.Errorf("unknown metric %q must be omitted, got:\n%s", absent, out)
@@ -87,8 +90,41 @@ func TestNilRecorderIsSafe(t *testing.T) {
 	r.SetAlarmState("disarmed")
 	r.SetDoor(false)
 	r.SetDevice("x", true)
+	r.SetKeypadAvailable(true)
+	r.KeypadAttempt("ok")
+	r.AlarmTransition("disarmed", "keypad")
 	if r.Render() != "" {
 		t.Error("nil recorder must render empty")
+	}
+}
+
+// Keypad attempts and alarm transitions are counters. The HELP/TYPE header is
+// written once per family even when several label values are present.
+func TestKeypadMetrics(t *testing.T) {
+	r := NewRecorder()
+	r.SetKeypadAvailable(true)
+	r.KeypadAttempt("ignored")
+	r.KeypadAttempt("ignored")
+	r.KeypadAttempt("ok")
+	r.AlarmTransition("disarmed", "keypad")
+	r.AlarmTransition("armed_away", "exit_delay")
+
+	out := r.Render()
+	for _, want := range []string{
+		"werkstatt_keypad_available 1",
+		`werkstatt_keypad_attempts_total{result="ignored"} 2`,
+		`werkstatt_keypad_attempts_total{result="ok"} 1`,
+		`werkstatt_alarm_transitions_total{to="armed_away",source="exit_delay"} 1`,
+		`werkstatt_alarm_transitions_total{to="disarmed",source="keypad"} 1`,
+		"# TYPE werkstatt_keypad_attempts_total counter",
+		"# TYPE werkstatt_alarm_transitions_total counter",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q", want)
+		}
+	}
+	if n := strings.Count(out, "# HELP werkstatt_keypad_attempts_total"); n != 1 {
+		t.Errorf("keypad attempts HELP lines = %d, want 1", n)
 	}
 }
 

@@ -26,6 +26,12 @@ type Stats struct {
 	Stalls            *float64
 }
 
+// transitionKey labels one alarm state transition by destination and source.
+type transitionKey struct {
+	to     string
+	source string
+}
+
 // Recorder collects gauge values and renders them in the Prometheus text
 // exposition format. Unknown values (never seen) are omitted from the
 // output instead of being reported as zero.
@@ -49,6 +55,10 @@ type Recorder struct {
 
 	devices map[string]bool
 
+	keypadAvailable *bool
+	keypadAttempts  map[string]uint64
+	transitions     map[transitionKey]uint64
+
 	stats Stats
 
 	frigateAPIDown *bool
@@ -57,7 +67,11 @@ type Recorder struct {
 
 // NewRecorder returns an empty recorder.
 func NewRecorder() *Recorder {
-	return &Recorder{devices: make(map[string]bool)}
+	return &Recorder{
+		devices:        make(map[string]bool),
+		keypadAttempts: make(map[string]uint64),
+		transitions:    make(map[transitionKey]uint64),
+	}
 }
 
 func b(v bool) float64 {
@@ -186,6 +200,38 @@ func (r *Recorder) SetDevice(device string, up bool) {
 	r.devices[device] = up
 }
 
+// SetKeypadAvailable records the keypad reader's retained availability.
+func (r *Recorder) SetKeypadAvailable(online bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.keypadAvailable = &online
+}
+
+// KeypadAttempt counts one completed keypad attempt by result (ok, denied,
+// locked, ignored, invalid).
+func (r *Recorder) KeypadAttempt(result string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.keypadAttempts[result]++
+}
+
+// AlarmTransition counts one audit transition by destination and source, so a
+// keypad disarm can be told from a command disarm after the fact.
+func (r *Recorder) AlarmTransition(to, source string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.transitions[transitionKey{to: to, source: source}]++
+}
+
 // SetStats records the Frigate /api/stats snapshot.
 func (r *Recorder) SetStats(s Stats) {
 	if r == nil {
@@ -222,6 +268,48 @@ func escapeLabel(s string) string {
 	return strings.ReplaceAll(s, "\n", `\n`)
 }
 
+// counterHeader writes the HELP/TYPE lines once per family; the per-sample
+// lines follow.
+func counterHeader(w *strings.Builder, name, help string) {
+	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n", name, help, name)
+}
+
+func renderKeypadAttempts(w *strings.Builder, attempts map[string]uint64) {
+	if len(attempts) == 0 {
+		return
+	}
+	counterHeader(w, "werkstatt_keypad_attempts_total", "Keypad attempts by result.")
+	results := make([]string, 0, len(attempts))
+	for result := range attempts {
+		results = append(results, result)
+	}
+	sort.Strings(results)
+	for _, result := range results {
+		fmt.Fprintf(w, "werkstatt_keypad_attempts_total{result=%q} %d\n", escapeLabel(result), attempts[result])
+	}
+}
+
+func renderTransitions(w *strings.Builder, transitions map[transitionKey]uint64) {
+	if len(transitions) == 0 {
+		return
+	}
+	counterHeader(w, "werkstatt_alarm_transitions_total", "Alarm transitions by destination and source.")
+	keys := make([]transitionKey, 0, len(transitions))
+	for key := range transitions {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].to != keys[j].to {
+			return keys[i].to < keys[j].to
+		}
+		return keys[i].source < keys[j].source
+	})
+	for _, key := range keys {
+		fmt.Fprintf(w, "werkstatt_alarm_transitions_total{to=%q,source=%q} %d\n",
+			escapeLabel(key.to), escapeLabel(key.source), transitions[key])
+	}
+}
+
 // Render returns the current gauges in the Prometheus text format.
 func (r *Recorder) Render() string {
 	if r == nil {
@@ -234,6 +322,10 @@ func (r *Recorder) Render() string {
 
 	if r.alarmStateSet {
 		gaugeLabel(&w, "werkstatt_alarm_state", "Alarm state (1 = active state).", "state", r.alarmState, 1)
+	}
+
+	if r.keypadAvailable != nil {
+		gauge(&w, "werkstatt_keypad_available", "Keypad reader online (1) or offline (0).", b(*r.keypadAvailable))
 	}
 
 	gauge(&w, "werkstatt_door_known", "Door reed state known (1) or unknown (0).", b(r.doorKnown))
@@ -281,6 +373,9 @@ func (r *Recorder) Render() string {
 	if r.frigateAPIDown != nil {
 		gauge(&w, "werkstatt_frigate_api_reachable", "Frigate API reachable (0 = last polls failed).", b(!*r.frigateAPIDown))
 	}
+
+	renderKeypadAttempts(&w, r.keypadAttempts)
+	renderTransitions(&w, r.transitions)
 
 	return w.String()
 }

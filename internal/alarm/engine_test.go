@@ -505,7 +505,7 @@ func TestPersonReviewFromFrigatePayloadTriggers(t *testing.T) {
 
 // ---- keypad wiring (ADR 0003) --------------------------------------------
 
-func newKeypadTestEngine(t *testing.T, grace time.Duration) (*Engine, *fakeClient) {
+func newKeypadTestEngine(t *testing.T, grace time.Duration) (*Engine, *fakeClient, *metrics.Recorder) {
 	t.Helper()
 	cfg := testEngineConfig(t)
 	cfg.StateFile = t.TempDir() + "/state.json"
@@ -520,10 +520,11 @@ func newKeypadTestEngine(t *testing.T, grace time.Duration) (*Engine, *fakeClien
 	cfg.KeypadLockoutHard = 5 * time.Minute
 	cfg.KeypadOfflineGrace = grace
 	client := newFakeClient()
+	rec := metrics.NewRecorder()
 	core := NewCore(cfg, nil, nil)
-	e := NewEngine(cfg, client, core, metrics.NewRecorder())
+	e := NewEngine(cfg, client, core, rec)
 	core.SetSink(e)
-	return e, client
+	return e, client, rec
 }
 
 // armKeypadEngine drives a fresh engine to armed_away.
@@ -545,7 +546,7 @@ func armKeypadEngine(t *testing.T, e *Engine, client *fakeClient) {
 }
 
 func TestKeypadInputDisarmsAndPublishesResult(t *testing.T) {
-	e, client := newKeypadTestEngine(t, time.Second)
+	e, client, _ := newKeypadTestEngine(t, time.Second)
 	armKeypadEngine(t, e, client)
 
 	client.deliver("werkstatt/keypad/input", `{"pin":"123456","device":"pi5","action":"disarm"}`)
@@ -565,7 +566,7 @@ func TestKeypadInputDisarmsAndPublishesResult(t *testing.T) {
 }
 
 func TestKeypadWrongPINStaysArmed(t *testing.T) {
-	e, client := newKeypadTestEngine(t, time.Second)
+	e, client, _ := newKeypadTestEngine(t, time.Second)
 	armKeypadEngine(t, e, client)
 
 	client.deliver("werkstatt/keypad/input", `{"pin":"000000","action":"disarm"}`)
@@ -585,7 +586,7 @@ func TestKeypadWrongPINStaysArmed(t *testing.T) {
 }
 
 func TestKeypadMalformedInputIsInvalid(t *testing.T) {
-	e, client := newKeypadTestEngine(t, time.Second)
+	e, client, _ := newKeypadTestEngine(t, time.Second)
 	armKeypadEngine(t, e, client)
 
 	client.deliver("werkstatt/keypad/input", `{not json`)
@@ -601,7 +602,7 @@ func TestKeypadMalformedInputIsInvalid(t *testing.T) {
 }
 
 func TestKeypadOfflineFaultAfterGraceAndClear(t *testing.T) {
-	e, client := newKeypadTestEngine(t, 10*time.Millisecond)
+	e, client, _ := newKeypadTestEngine(t, 10*time.Millisecond)
 	e.Start()
 	// Bootstrap to become ready (a fresh boot with no evidence is disarmed).
 	waitFor(t, time.Second, func() bool { return client.pubCount("frigate/profile/set") > 0 }, "bootstrap")
@@ -628,6 +629,44 @@ func TestKeypadOfflineFaultAfterGraceAndClear(t *testing.T) {
 		pubs := client.pubsOn("werkstatt/alarm/fault")
 		return len(pubs) > 0 && pubs[len(pubs)-1].payload == ""
 	}, "fault cleared")
+}
+
+// The keypad counters are the post-hoc trail: the audit topic is not retained,
+// so without them a keypad disarm cannot be told from a command disarm after
+// the fact. {to="disarmed",source="keypad"} answers exactly that question.
+func TestKeypadMetricsCountAttemptAndTransition(t *testing.T) {
+	e, client, rec := newKeypadTestEngine(t, time.Second)
+	armKeypadEngine(t, e, client)
+
+	client.deliver("werkstatt/keypad/available", "online")
+	client.deliver("werkstatt/keypad/input", `{"pin":"123456","device":"shop","action":"disarm"}`)
+
+	waitFor(t, time.Second, func() bool {
+		return strings.Contains(rec.Render(), `werkstatt_keypad_attempts_total{result="ok"} 1`)
+	}, "ok attempt counter")
+	waitFor(t, time.Second, func() bool {
+		return strings.Contains(rec.Render(), `werkstatt_alarm_transitions_total{to="disarmed",source="keypad"} 1`)
+	}, "keypad disarm transition")
+	if out := rec.Render(); !strings.Contains(out, "werkstatt_keypad_available 1") {
+		t.Errorf("missing keypad availability:\n%s", out)
+	}
+}
+
+// An attempt while disarmed is ignored by policy, and the counter still moves:
+// that is the signal that the reader works without changing the alarm state.
+func TestKeypadIgnoredAttemptIsCounted(t *testing.T) {
+	e, client, rec := newKeypadTestEngine(t, time.Second)
+	e.Start()
+	waitFor(t, time.Second, func() bool { return client.pubCount("frigate/profile/set") > 0 }, "bootstrap")
+
+	client.deliver("werkstatt/keypad/input", `{"pin":"123456","action":"disarm"}`)
+	waitFor(t, time.Second, func() bool {
+		return strings.Contains(rec.Render(), `werkstatt_keypad_attempts_total{result="ignored"} 1`)
+	}, "ignored attempt counter")
+
+	if pubs := client.pubsOn("werkstatt/alarm/state"); len(pubs) > 0 && pubs[len(pubs)-1].payload != "disarmed" {
+		t.Fatalf("state = %q, want disarmed", pubs[len(pubs)-1].payload)
+	}
 }
 
 func TestKeypadUnsubscribedWhenDisabled(t *testing.T) {

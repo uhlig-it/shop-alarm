@@ -58,6 +58,7 @@ type Engine struct {
 	lastState        State
 
 	keypadOfflineTimer *time.Timer
+	keypadOnline       *bool // last availability seen (nil until first message)
 }
 
 // NewEngine builds the engine; an existing state file is loaded up front.
@@ -271,6 +272,16 @@ func (e *Engine) Event(kind string, details map[string]string) {
 	e.mu.Lock()
 	state := e.lastState
 	e.mu.Unlock()
+	// Audit details are safe by construction (the keypad event carries result,
+	// state, failures and device, never the PIN), so they may be logged.
+	slog.Info("audit event", "type", kind, "state", string(state), "details", details)
+	if kind == "transition" {
+		source := details["source"]
+		if source == "" {
+			source = "unspecified"
+		}
+		e.metrics.AlarmTransition(details["to"], source)
+	}
 	rec := map[string]any{
 		"ts":    time.Now().Format(time.RFC3339),
 		"type":  kind,
@@ -305,6 +316,7 @@ func (e *Engine) KeypadResult(result, state, action string) {
 	if !e.isReady() {
 		return
 	}
+	e.metrics.KeypadAttempt(result)
 	b, err := json.Marshal(map[string]string{
 		"result": result,
 		"state":  state,
@@ -665,6 +677,15 @@ func (e *Engine) handleKeypad(payload string) {
 func (e *Engine) handleKeypadAvailable(payload string) {
 	online := strings.EqualFold(payload, "online")
 	e.core.KeypadAvailable(online) // publishes the attributes (locks core, not engine)
+	e.metrics.SetKeypadAvailable(online)
+
+	e.mu.Lock()
+	changed := e.keypadOnline == nil || *e.keypadOnline != online
+	e.keypadOnline = &online
+	e.mu.Unlock()
+	if changed {
+		slog.Info("keypad availability changed", "online", online)
+	}
 
 	if online {
 		e.mu.Lock()
