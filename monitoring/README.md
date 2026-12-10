@@ -60,6 +60,7 @@ Two formats, same contract:
 * **Row "MQTT broker"** — connected clients, message rates (per second, 5 m window).
 * **Row "Frigate detail"** — camera fps, detection fps, connection quality, reconnects/stalls per hour.
 * **Row "Devices"** — per-device stat squares (gosund-0/1/2, sonoff-0/2, irlight, lightservo) colored by `werkstatt_device_up`.
+* **Row "Keypad"** — reader availability, keypad attempts by result per hour, keypad disarms in the last 24 h (`{to="disarmed",source="keypad"}`), and all alarm transitions by destination/source.
 
 Panel styling: thresholds `1`/`0` (green>red) for binary stats; `werkstatt_alarm_state` uses value mappings (disarmed=green, armed_away=blue, pending=yellow, triggered=red); time-series use `$__rate_interval`.
 

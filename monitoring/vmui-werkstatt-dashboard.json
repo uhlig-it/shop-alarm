@@ -168,6 +168,35 @@
           "width": 4
         }
       ]
+    },
+    {
+      "title": "Keypad (ADR 0003)",
+      "panels": [
+        {
+          "title": "Keypad reader",
+          "description": "**1 = the mqtt-keypad reader on shop is online** (`werkstatt_keypad_available`, from the retained LWT). 0 = the local keypad disarm path is unavailable.",
+          "expr": ["werkstatt_keypad_available"],
+          "width": 4
+        },
+        {
+          "title": "Keypad attempts (per hour)",
+          "description": "Completed keypad attempts by result. `ignored` increments while the alarm is disarmed, so it proves the reader works without changing state; `denied` and `locked` are wrong-PIN outcomes.",
+          "expr": ["increase(werkstatt_keypad_attempts_total[1h])"],
+          "width": 8
+        },
+        {
+          "title": "Keypad disarms (24 h)",
+          "description": "Alarm disarms attributed to the keypad. A non-zero value proves the local keypad path works, which the non-retained audit topic cannot show after the fact.",
+          "expr": ["increase(werkstatt_alarm_transitions_total{to=\"disarmed\",source=\"keypad\"}[24h])"],
+          "width": 4
+        },
+        {
+          "title": "Alarm transitions (per hour)",
+          "description": "All state transitions by destination and source. `disarmed` with `command` is the app/NFC path; `disarmed` with `keypad` is the reader.",
+          "expr": ["increase(werkstatt_alarm_transitions_total[1h])"],
+          "width": 8
+        }
+      ]
     }
   ]
 }
