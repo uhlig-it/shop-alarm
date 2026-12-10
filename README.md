@@ -56,7 +56,7 @@ STATE_FILE=/var/lib/shop-alarm/state.json HEALTH_ADDR=:9101 \
 
 ## Monitoring
 
-`/metrics` exposes the `werkstatt-*` gauges consumed by the monitoring dashboard (alarm state, door, bridge, Frigate switches/profile, device LWTs, Frigate stats). Metric contract, dashboard and alerting rules: `monitoring/README.md`; the live vmui dashboard is `monitoring/vmui-werkstatt-dashboard.json` in this repo and is installed by the shop-alarm play in `uhlig-it/infrastructure`; the Grafana-format copy is `monitoring/werkstatt-dashboard.json`.
+`/metrics` exposes the `werkstatt-*` gauges consumed by the monitoring dashboard (alarm state, door, bridge, Frigate switches/profile, device LWTs, Frigate stats). Metric contract, dashboard and alerting rules: `monitoring/README.md`; the live vmui dashboard is `monitoring/vmui-werkstatt-dashboard.json` in this repo and is installed by the shop-alarm play in `uhlig-it/infrastructure`.
 
 ## Home Assistant
 
