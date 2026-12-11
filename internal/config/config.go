@@ -46,14 +46,17 @@ type Config struct {
 	RadioTopic  string // radio / SwitchBot command topic
 	Blink1Topic string // blink(1) RGB LED command topic
 
-	// Keypad PIN entry (ADR 0003). The keypad reader on the untrusted shop Pi
-	// only forwards completed attempts; the PIN is compared here on opus.
+	// Keypad entry (ADR 0003, ADR 0006). The keypad reader on the untrusted shop
+	// Pi only forwards completed attempts; the PIN and the action policy live
+	// here on opus.
 	KeypadEnabled          bool
-	KeypadPIN              string // never logged; digits only, at least six
-	KeypadTopic            string // reader -> opus, completed attempt JSON
-	KeypadResultTopic      string // opus -> reader, per-attempt result JSON
-	KeypadAvailableTopic   string // reader -> opus, retained online/offline
-	KeypadLockoutAfter     int    // failures before the first lockout
+	KeypadPIN              string   // never logged; digits only, at least six
+	KeypadTopic            string   // reader -> opus, completed attempt JSON
+	KeypadResultTopic      string   // opus -> reader, per-attempt result JSON
+	KeypadAvailableTopic   string   // reader -> opus, retained online/offline
+	KeypadChannelTopic     string   // opus -> mqtt-router, raw <channel><sign>
+	KeypadChannels         []string // allowed channel digits, e.g. 1,2,3
+	KeypadLockoutAfter     int      // failures before the first lockout
 	KeypadLockout          time.Duration
 	KeypadLockoutHardAfter int // failures before the long lockout
 	KeypadLockoutHard      time.Duration
@@ -140,6 +143,8 @@ func Load() (Config, error) {
 		KeypadTopic:          env("KEYPAD_TOPIC", root+"/keypad/input"),
 		KeypadResultTopic:    env("KEYPAD_RESULT_TOPIC", root+"/keypad/result"),
 		KeypadAvailableTopic: env("KEYPAD_AVAILABLE_TOPIC", root+"/keypad/available"),
+		KeypadChannelTopic:   env("KEYPAD_CHANNEL_TOPIC", root+"/keypad/channel"),
+		KeypadChannels:       listEnvDefault("KEYPAD_CHANNELS", "1", "2", "3"),
 
 		StateFile: env("STATE_FILE", "/var/lib/shop-alarm/state.json"),
 

@@ -8,6 +8,13 @@ import (
 )
 
 // recorder implements Sink for tests.
+type recordedPublish struct {
+	topic    string
+	payload  string
+	qos      byte
+	retained bool
+}
+
 type recorder struct {
 	states    []Data
 	faults    [][]byte
@@ -19,11 +26,14 @@ type recorder struct {
 	disarmSeq int
 	verify    int
 	keypadRes []string // "result|state|action" per attempt
+	publishes []recordedPublish
 }
 
-func (r *recorder) Publish(string, []byte, byte, bool) {}
-func (r *recorder) StateChanged(d Data)                { r.states = append(r.states, d) }
-func (r *recorder) FaultChanged(p []byte)              { r.faults = append(r.faults, p) }
+func (r *recorder) Publish(topic string, payload []byte, qos byte, retained bool) {
+	r.publishes = append(r.publishes, recordedPublish{topic, string(payload), qos, retained})
+}
+func (r *recorder) StateChanged(d Data)   { r.states = append(r.states, d) }
+func (r *recorder) FaultChanged(p []byte) { r.faults = append(r.faults, p) }
 func (r *recorder) Event(kind string, details map[string]string) {
 	r.events = append(r.events, kind)
 	r.eventData = append(r.eventData, details)
@@ -637,6 +647,8 @@ func testKeypadCore(into *recorder) (*Core, *time.Time) {
 		FrigateCameraName:      "werkstatt",
 		KeypadEnabled:          true,
 		KeypadPIN:              "123456",
+		KeypadChannelTopic:     "werkstatt/keypad/channel",
+		KeypadChannels:         []string{"1", "2", "3"},
 		KeypadLockoutAfter:     3,
 		KeypadLockout:          60 * time.Second,
 		KeypadLockoutHardAfter: 6,
@@ -654,8 +666,12 @@ func armAwayBaseline(c *Core) {
 }
 
 func lastKeypadEvent(r *recorder) map[string]string {
+	return lastEventData(r, "keypad")
+}
+
+func lastEventData(r *recorder, kind string) map[string]string {
 	for i := len(r.events) - 1; i >= 0; i-- {
-		if r.events[i] == "keypad" {
+		if r.events[i] == kind {
 			return r.eventData[i]
 		}
 	}
@@ -770,6 +786,173 @@ func TestKeypadInvalidActionRejected(t *testing.T) {
 	}
 	if got := r.keypadRes; len(got) != 2 || got[0] != "invalid|armed_away|" || got[1] != "invalid|armed_away|arm" {
 		t.Fatalf("keypad results = %v", got)
+	}
+}
+
+func TestKeypadArmCommandStartsArming(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+	armedBaseline(c)
+
+	c.Keypad(KeypadAttempt{Device: "shop", Action: KeypadActionArm})
+
+	if got := c.Snapshot().State; got != StateArming {
+		t.Fatalf("state = %s, want arming", got)
+	}
+	if r.armSeq != 1 {
+		t.Fatalf("ArmSequence called %d times, want 1", r.armSeq)
+	}
+	if got := lastKeypadEvent(r); got == nil || got["result"] != KeypadResultOK || got["action"] != "arm" || got["command"] != KeypadActionArm {
+		t.Fatalf("keypad event = %v, want ok/arm with raw command", got)
+	}
+	if got := r.keypadRes; len(got) != 1 || got[0] != "ok|arming|arm" {
+		t.Fatalf("keypad result = %v, want [ok|arming|arm]", got)
+	}
+	if got := lastEventData(r, "transition"); got == nil || got["to"] != string(StateArming) || got["source"] != "keypad" {
+		t.Fatalf("arming transition = %v, want source keypad", got)
+	}
+}
+
+func TestKeypadArmCommandIgnoredWhileArmed(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+	armAwayBaseline(c)
+	before := r.armSeq
+
+	c.Keypad(KeypadAttempt{Action: KeypadActionArm})
+
+	if got := c.Snapshot().State; got != StateArmedAway {
+		t.Fatalf("state = %s, want armed_away", got)
+	}
+	if r.armSeq != before {
+		t.Fatalf("ArmSequence called %d times, want %d", r.armSeq, before)
+	}
+	if got := r.keypadRes; len(got) != 1 || got[0] != "ignored|armed_away|arm" {
+		t.Fatalf("keypad result = %v", got)
+	}
+}
+
+func TestKeypadArmCommandBlockedByPreconditions(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+	// No Frigate online and no door state: both arm preconditions fail.
+
+	c.Keypad(KeypadAttempt{Action: KeypadActionArm})
+
+	if got := c.Snapshot().State; got != StateDisarmed {
+		t.Fatalf("state = %s, want disarmed", got)
+	}
+	if r.armSeq != 0 {
+		t.Fatalf("ArmSequence called %d times, want 0", r.armSeq)
+	}
+	if got := r.keypadRes; len(got) != 1 || got[0] != "blocked|disarmed|arm" {
+		t.Fatalf("keypad result = %v, want [blocked|disarmed|arm]", got)
+	}
+	if got := lastKeypadEvent(r); got == nil || got["result"] != KeypadResultBlocked {
+		t.Fatalf("keypad event = %v, want blocked", got)
+	}
+	if !hasEvent(r, "arm_failed") {
+		t.Fatalf("events = %v, want arm_failed", r.events)
+	}
+	if got := lastEventData(r, "arm_failed"); got == nil || got["source"] != "keypad" {
+		t.Fatalf("arm_failed = %v, want source keypad", got)
+	}
+	if len(r.faults) == 0 || len(r.faults[len(r.faults)-1]) == 0 {
+		t.Fatal("preconditions fault not published")
+	}
+}
+
+func TestKeypadChannelCommandForwards(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+
+	c.Keypad(KeypadAttempt{Device: "shop", Action: "cmd:1-"})
+
+	if got := c.Snapshot().State; got != StateDisarmed {
+		t.Fatalf("state = %s, want disarmed", got)
+	}
+	if len(r.publishes) != 1 {
+		t.Fatalf("publishes = %v, want 1", r.publishes)
+	}
+	p := r.publishes[0]
+	if p.topic != "werkstatt/keypad/channel" || p.payload != "1-" || p.qos != 0 || p.retained {
+		t.Fatalf("publish = %+v, want 1- on keypad/channel qos0 not retained", p)
+	}
+	if got := r.keypadRes; len(got) != 1 || got[0] != "ok|disarmed|cmd:1-" {
+		t.Fatalf("keypad result = %v", got)
+	}
+	if got := lastKeypadEvent(r); got == nil || got["action"] != "cmd:1-" || got["result"] != KeypadResultOK {
+		t.Fatalf("keypad event = %v, want cmd:1- ok", got)
+	}
+}
+
+func TestKeypadChannelCommandIgnoredWhileArmed(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+	armAwayBaseline(c)
+
+	c.Keypad(KeypadAttempt{Action: "cmd:1-"})
+
+	if got := c.Snapshot().State; got != StateArmedAway {
+		t.Fatalf("state = %s, want armed_away", got)
+	}
+	if len(r.publishes) != 0 {
+		t.Fatalf("publishes = %v, want none while armed", r.publishes)
+	}
+	if got := r.keypadRes; len(got) != 1 || got[0] != "ignored|armed_away|cmd:1-" {
+		t.Fatalf("keypad result = %v", got)
+	}
+}
+
+func TestKeypadChannelCommandInvalid(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+	actions := []string{"cmd:9+", "cmd:1*", "cmd:1", "cmd:1-extra", "cmd:"}
+	for _, action := range actions {
+		c.Keypad(KeypadAttempt{Action: action})
+	}
+	if len(r.publishes) != 0 {
+		t.Fatalf("publishes = %v, want none for invalid channels", r.publishes)
+	}
+	got := r.keypadRes
+	if len(got) != len(actions) {
+		t.Fatalf("results = %v, want %d", got, len(actions))
+	}
+	for i, action := range actions {
+		if want := "invalid|disarmed|" + action; got[i] != want {
+			t.Fatalf("result[%d] = %q, want %q", i, got[i], want)
+		}
+	}
+}
+
+func TestKeypadDisarmResetsLockout(t *testing.T) {
+	r := &recorder{}
+	c, _ := testKeypadCore(r)
+	armAwayBaseline(c)
+
+	for i := 0; i < 3; i++ {
+		c.Keypad(KeypadAttempt{PIN: "000000", Action: KeypadActionDisarm})
+	}
+	if c.keypadFailures != 3 {
+		t.Fatalf("failures = %d, want 3", c.keypadFailures)
+	}
+
+	// A disarm from another front end clears the keypad lockout.
+	c.Command(CmdDisarm)
+	if c.keypadFailures != 0 {
+		t.Fatalf("failures = %d, want 0 after disarm", c.keypadFailures)
+	}
+	if HasDeadline(c.keypadLockedUntil) {
+		t.Fatal("keypad lockout still set after disarm")
+	}
+
+	// Arm again; the correct keypad PIN must not be refused as locked.
+	armedBaseline(c)
+	c.Command(CmdArmAway)
+	c.Door(false)
+	c.Keypad(KeypadAttempt{PIN: "123456", Action: KeypadActionDisarm})
+	if got := c.Snapshot().State; got != StateDisarmed {
+		t.Fatalf("state = %s, want disarmed", got)
 	}
 }
 

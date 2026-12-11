@@ -34,11 +34,13 @@ STATE_FILE=/var/lib/shop-alarm/state.json HEALTH_ADDR=:9101 \
 | `FRIGATE_CAMERA` | `werkstatt` | camera name for the stats fields |
 | `STATS_INTERVAL` | `30s` | stats poll cadence |
 | `DISCOVERY_PREFIX` | `homeassistant` | HA discovery prefix |
-| `KEYPAD_ENABLED` | `false` | enable keypad PIN entry (ADR 0003) |
-| `KEYPAD_PIN` | – | digits only, at least six; required when enabled and never logged |
+| `KEYPAD_ENABLED` | `false` | enable keypad entry (ADR 0003, ADR 0006) |
+| `KEYPAD_PIN` | – | disarm PIN: digits only, at least six; required when enabled and never logged |
 | `KEYPAD_TOPIC` | `<prefix>/keypad/input` | reader → opus completed attempt (QoS 1, not retained) |
 | `KEYPAD_RESULT_TOPIC` | `<prefix>/keypad/result` | opus → reader attempt result (not retained) |
 | `KEYPAD_AVAILABLE_TOPIC` | `<prefix>/keypad/available` | reader retained `online`/`offline` (LWT) |
+| `KEYPAD_CHANNEL_TOPIC` | `<prefix>/keypad/channel` | opus → mqtt-router raw `<channel><sign>` (QoS 0, not retained) |
+| `KEYPAD_CHANNELS` | `1,2,3` | allowed channel digits; shop-alarm forwards only these |
 | `KEYPAD_LOCKOUT_AFTER`, `KEYPAD_LOCKOUT` | `3`, `60s` | failures before the first lockout and its duration |
 | `KEYPAD_LOCKOUT_HARD_AFTER`, `KEYPAD_LOCKOUT_HARD` | `6`, `5m` | failures before the long lockout and its duration |
 | `KEYPAD_OFFLINE_GRACE` | `60s` | time offline before the `keypad_offline` fault |
@@ -48,9 +50,10 @@ STATE_FILE=/var/lib/shop-alarm/state.json HEALTH_ADDR=:9101 \
 * `<prefix>/alarm/cmnd` — `ARM_AWAY`, `DISARM`, `ACK`, `REARM` (never retained)
 * `<prefix>/alarm/state` — retained, HA vocabulary: `disarmed`, `arming`, `armed_away`, `pending`, `triggered`
 * `<prefix>/alarm/fault`, `<prefix>/alarm/attributes`, `<prefix>/alarm/available` (LWT), `<prefix>/alarm/events` (audit)
-* `<prefix>/keypad/input` — completed keypad attempt `{"pin":"…","device":"…","action":"disarm"}` (when enabled; `action` mandatory)
-* `<prefix>/keypad/result` — `{"result":"ok|denied|locked|ignored|invalid","state":"…","action":"…"}` (not retained)
+* `<prefix>/keypad/input` — completed keypad attempt `{"pin":"…","device":"…","action":"disarm|cmd:0|cmd:<channel><sign>"}` (when enabled; `action` mandatory)
+* `<prefix>/keypad/result` — `{"result":"ok|denied|locked|blocked|ignored|invalid","state":"…","action":"…"}` (not retained)
 * `<prefix>/keypad/available` — reader availability via MQTT LWT; drives the `keypad` attribute and the `keypad_offline` fault
+* `<prefix>/keypad/channel` — raw `<channel><sign>` forwarded to `mqtt-router` while disarmed (QoS 0, not retained)
 * `frigate/profile/set` — `armed`/`disarmed` (reconciliation + switching)
 * supervision inputs: `frigate/available`, `frigate/<cam>/detect/state`, `/recordings/state`, `/status/detect`, `frigate/reviews`, `frigate/profile/state`, `$SYS/broker/connection/<remote>/state`
 
@@ -99,11 +102,15 @@ Every `DISARM` edge is the same path and runs the disarm actor sequence. Door an
 
 Full procedure — reviewing footage, clearing the state, and triage by trigger source — is in `docs/runbook.md`.
 
-## Keypad PIN entry (ADR 0003)
+## Keypad entry (ADR 0003, ADR 0006)
 
-A USB numeric keypad at the door is an additional local front end for when Home Assistant is unreachable. The reader on the untrusted shop Pi only forwards completed attempts; the PIN lives here on opus. The policy is small and state-aware: a correct PIN on `disarm` calls the same `Core.disarm` path as the panel, Siri and NFC; a wrong PIN while armed is audited as `denied` and counts toward the lockout; any attempt while disarmed is `ignored` without a comparison, so the keypad is not a PIN oracle while the alarm is off. Every attempt produces one `keypad` audit event and a `keypad/result` message; a successful disarm also produces the normal `transition` event with `source=keypad`. The reader's availability is exposed as the `keypad` attribute and raises `keypad_offline` after `KEYPAD_OFFLINE_GRACE`. The keypad is never an arming precondition. Design record: ADR 0003 in `uhlig-it/infrastructure`; reader: [`uhlig-it/mqtt-keypad`](https://github.com/uhlig-it/mqtt-keypad).
+A USB numeric keypad at the door is an additional local front end for when Home Assistant is unreachable. The reader on the untrusted shop Pi only forwards completed attempts; the disarm PIN lives here on opus. There are two input modes: a plain PIN + `Enter` is the disarm attempt, and `*0` + `Enter` arms. The disarm policy is unchanged: a correct PIN calls the same `Core.disarm` path as the panel, Siri and NFC; a wrong PIN while armed is audited as `denied` and counts toward the lockout; any disarm attempt while disarmed is `ignored` without a comparison, so the keypad is not a PIN oracle while the alarm is off.
 
-To rotate the PIN, update `vault_shop_alarm_pin` in the vault, redeploy `playbooks/services/shop-alarm.yml`, and verify one successful and one failed attempt. The reader needs no change because it never sees the PIN. Because the lockout state is memory-only, the redeploy also clears any active lockout.
+The second mode is the no-PIN disarmed-state command set from ADR 0006. `<channel><sign>` + `Enter` (for example `1-`, `1+`) is accepted only while disarmed. shop-alarm validates the channel against `KEYPAD_CHANNELS`, audits the attempt, and forwards the raw payload to `mqtt-router` on `<prefix>/keypad/channel`; the router maps the channel to the light, radio or power. The alarm does not know which channel is which. The radio is a toggle: both `2+` and `2-` toggle it, so a second press reaches the desired state.
+
+Every attempt produces one `keypad` audit event and one `keypad/result` message. The result set is `ok`, `denied`, `locked`, `blocked` (arm preconditions failed), `ignored` (wrong state) and `invalid` (unknown or malformed action). A successful keypad disarm carries `source=keypad`; a keypad arm carries `source=keypad` on the `arming` transition. The reader's availability is exposed as the `keypad` attribute and raises `keypad_offline` after `KEYPAD_OFFLINE_GRACE`. The keypad is never an arming precondition. Design record: ADR 0003 and ADR 0006 in `uhlig-it/infrastructure`; reader and label: [`uhlig-it/mqtt-keypad`](https://github.com/uhlig-it/mqtt-keypad).
+
+To rotate the PIN, update `vault_shop_alarm_pin` in the vault, redeploy `playbooks/services/shop-alarm.yml`, and verify one successful and one failed attempt. The reader needs no change because it does not hold the configured PIN. Because the lockout state is memory-only, the redeploy also clears any active lockout.
 
 ## License
 

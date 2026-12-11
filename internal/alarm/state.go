@@ -147,9 +147,9 @@ type Core struct {
 	faults map[string]Fault
 	acked  bool
 
-	// Keypad PIN entry (ADR 0003): reader availability plus the memory-only
-	// failure counter and lockout deadline. None of it is persisted, so a
-	// restart or a PIN rotation clears any active lockout.
+	// Keypad PIN entry (ADR 0003, ADR 0006): reader availability plus the
+	// memory-only failure counter and lockout deadline. None of it is persisted,
+	// so a restart or a PIN rotation clears any active lockout.
 	keypadAvailable   string // "", "online", "offline"
 	keypadFailures    int
 	keypadLockedUntil time.Time
@@ -349,7 +349,7 @@ func (c *Core) Command(cmd string) {
 		switch cmd {
 		case CmdArmAway:
 			*acts = append(*acts, func() { c.out.Event("command", map[string]string{"command": cmd}) })
-			c.arm(acts)
+			c.arm(acts, "command")
 		case CmdDisarm:
 			*acts = append(*acts, func() { c.out.Event("command", map[string]string{"command": cmd}) })
 			c.disarm(acts, "command")
@@ -365,12 +365,25 @@ func (c *Core) Command(cmd string) {
 	})
 }
 
-func (c *Core) arm(acts *[]func()) {
+// armOutcome lets the keypad distinguish a started arm from a refused one.
+type armOutcome int
+
+const (
+	armStarted armOutcome = iota
+	armRefusedState
+	armRefusedPreconditions
+)
+
+func (c *Core) arm(acts *[]func(), source string) armOutcome {
 	if c.data.State != StateDisarmed {
 		*acts = append(*acts, func() {
-			c.out.Event("arm_failed", map[string]string{"reason": "not_disarmed", "state": string(c.data.State)})
+			c.out.Event("arm_failed", map[string]string{
+				"reason": "not_disarmed",
+				"state":  string(c.data.State),
+				"source": source,
+			})
 		})
-		return
+		return armRefusedState
 	}
 
 	now := c.now()
@@ -397,8 +410,10 @@ func (c *Core) arm(acts *[]func()) {
 	if len(problems) > 0 {
 		joined := strings.Join(problems, "; ")
 		c.setFaultLocked(acts, "preconditions", map[string]any{"problems": problems})
-		*acts = append(*acts, func() { c.out.Event("arm_failed", map[string]string{"reason": joined}) })
-		return
+		*acts = append(*acts, func() {
+			c.out.Event("arm_failed", map[string]string{"reason": joined, "source": source})
+		})
+		return armRefusedPreconditions
 	}
 
 	c.clearFaultLocked(acts, "preconditions")
@@ -409,13 +424,23 @@ func (c *Core) arm(acts *[]func()) {
 	c.data.EscalationDeadline = time.Time{}
 	delay := c.cfg.ExitDelay
 	*acts = append(*acts, func() {
-		c.out.Event("transition", map[string]string{"to": string(StateArming), "exit_delay": delay.String()})
+		c.out.Event("transition", map[string]string{
+			"to":         string(StateArming),
+			"exit_delay": delay.String(),
+			"source":     source,
+		})
 	})
 	*acts = append(*acts, func() { c.out.ArmSequence() })
+	return armStarted
 }
 
 func (c *Core) disarm(acts *[]func(), source string) {
 	c.acked = false
+	// A disarm from any front end proves the alarm is off; a stale keypad
+	// lockout must not block the next emergency keypad disarm after a no-PIN
+	// arm (ADR 0006).
+	c.keypadFailures = 0
+	c.keypadLockedUntil = time.Time{}
 	c.lastReviewID = ""
 	c.triggerSource = ""
 	c.clearFaultLocked(acts, "preconditions")
