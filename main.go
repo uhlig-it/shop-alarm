@@ -17,7 +17,7 @@ import (
 	"github.com/uhlig-it/shop-alarm/internal/metrics"
 )
 
-var versionNumber = "0.3.0"
+var versionNumber = "0.4.0"
 
 var (
 	showVersion = flag.Bool("version", false, "Show the Application Version")
