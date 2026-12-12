@@ -40,7 +40,7 @@ STATE_FILE=/var/lib/shop-alarm/state.json HEALTH_ADDR=:9101 \
 | `KEYPAD_RESULT_TOPIC` | `<prefix>/keypad/result` | opus → reader attempt result (not retained) |
 | `KEYPAD_AVAILABLE_TOPIC` | `<prefix>/keypad/available` | reader retained `online`/`offline` (LWT) |
 | `KEYPAD_CHANNEL_TOPIC` | `<prefix>/keypad/channel` | opus → mqtt-router raw `<channel><sign>` (QoS 0, not retained) |
-| `KEYPAD_CHANNELS` | `1,2,3` | allowed channel digits; shop-alarm forwards only these |
+| `KEYPAD_CHANNELS` | `2,3` | allowed channel digits; shop-alarm forwards only these (channel `1` is reserved) |
 | `KEYPAD_LOCKOUT_AFTER`, `KEYPAD_LOCKOUT` | `3`, `60s` | failures before the first lockout and its duration |
 | `KEYPAD_LOCKOUT_HARD_AFTER`, `KEYPAD_LOCKOUT_HARD` | `6`, `5m` | failures before the long lockout and its duration |
 | `KEYPAD_OFFLINE_GRACE` | `60s` | time offline before the `keypad_offline` fault |

@@ -515,7 +515,7 @@ func newKeypadTestEngine(t *testing.T, grace time.Duration) (*Engine, *fakeClien
 	cfg.KeypadResultTopic = "werkstatt/keypad/result"
 	cfg.KeypadAvailableTopic = "werkstatt/keypad/available"
 	cfg.KeypadChannelTopic = "werkstatt/keypad/channel"
-	cfg.KeypadChannels = []string{"1", "2", "3"}
+	cfg.KeypadChannels = []string{"2", "3"}
 	cfg.KeypadLockoutAfter = 3
 	cfg.KeypadLockout = 60 * time.Second
 	cfg.KeypadLockoutHardAfter = 6
@@ -637,20 +637,20 @@ func TestKeypadChannelCommandForwardsToRouter(t *testing.T) {
 	e.Start()
 	waitFor(t, time.Second, func() bool { return client.pubCount("frigate/profile/set") > 0 }, "bootstrap")
 
-	client.deliver("werkstatt/keypad/input", `{"device":"shop","action":"cmd:1-"}`)
+	client.deliver("werkstatt/keypad/input", `{"device":"shop","action":"cmd:3-"}`)
 
 	waitFor(t, time.Second, func() bool { return client.pubCount("werkstatt/keypad/channel") > 0 }, "keypad channel publish")
 	pubs := client.pubsOn("werkstatt/keypad/channel")
-	if pubs[0].payload != "1-" {
-		t.Fatalf("keypad/channel payload = %q, want 1-", pubs[0].payload)
+	if pubs[0].payload != "3-" {
+		t.Fatalf("keypad/channel payload = %q, want 3-", pubs[0].payload)
 	}
 	waitFor(t, time.Second, func() bool { return client.pubCount("werkstatt/keypad/result") > 0 }, "keypad result")
 	var res map[string]string
 	if err := json.Unmarshal([]byte(client.pubsOn("werkstatt/keypad/result")[0].payload), &res); err != nil {
 		t.Fatalf("result not JSON: %v", err)
 	}
-	if res["result"] != "ok" || res["state"] != "disarmed" || res["action"] != "cmd:1-" {
-		t.Fatalf("result = %v, want ok/disarmed/cmd:1-", res)
+	if res["result"] != "ok" || res["state"] != "disarmed" || res["action"] != "cmd:3-" {
+		t.Fatalf("result = %v, want ok/disarmed/cmd:3-", res)
 	}
 }
 

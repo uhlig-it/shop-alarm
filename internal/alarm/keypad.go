@@ -161,7 +161,7 @@ func (c *Core) keypadArmLocked(acts *[]func()) string {
 
 // keypadChannelLocked validates a channel command, gates it to disarmed and
 // forwards the raw <channel><sign> payload to mqtt-router. The alarm does not
-// know which channel is lights, radio or power; that mapping is the router's.
+// know which channel is radio or power; that mapping is the router's.
 func (c *Core) keypadChannelLocked(acts *[]func(), attempt KeypadAttempt) string {
 	raw := strings.TrimPrefix(attempt.Action, keypadCommandPrefix)
 	channel, sign, ok := splitKeypadChannel(raw)

@@ -55,7 +55,7 @@ type Config struct {
 	KeypadResultTopic      string   // opus -> reader, per-attempt result JSON
 	KeypadAvailableTopic   string   // reader -> opus, retained online/offline
 	KeypadChannelTopic     string   // opus -> mqtt-router, raw <channel><sign>
-	KeypadChannels         []string // allowed channel digits, e.g. 1,2,3
+	KeypadChannels         []string // allowed channel digits, e.g. 2,3
 	KeypadLockoutAfter     int      // failures before the first lockout
 	KeypadLockout          time.Duration
 	KeypadLockoutHardAfter int // failures before the long lockout
@@ -144,7 +144,7 @@ func Load() (Config, error) {
 		KeypadResultTopic:    env("KEYPAD_RESULT_TOPIC", root+"/keypad/result"),
 		KeypadAvailableTopic: env("KEYPAD_AVAILABLE_TOPIC", root+"/keypad/available"),
 		KeypadChannelTopic:   env("KEYPAD_CHANNEL_TOPIC", root+"/keypad/channel"),
-		KeypadChannels:       listEnvDefault("KEYPAD_CHANNELS", "1", "2", "3"),
+		KeypadChannels:       listEnvDefault("KEYPAD_CHANNELS", "2", "3"),
 
 		StateFile: env("STATE_FILE", "/var/lib/shop-alarm/state.json"),
 

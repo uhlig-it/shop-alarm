@@ -76,8 +76,8 @@ func TestKeypadDefaultsAndPrefix(t *testing.T) {
 	if cfg.KeypadChannelTopic != "werkstatt/keypad/channel" {
 		t.Errorf("KeypadChannelTopic = %q", cfg.KeypadChannelTopic)
 	}
-	if got := strings.Join(cfg.KeypadChannels, ","); got != "1,2,3" {
-		t.Errorf("KeypadChannels = %q, want 1,2,3", got)
+	if got := strings.Join(cfg.KeypadChannels, ","); got != "2,3" {
+		t.Errorf("KeypadChannels = %q, want 2,3", got)
 	}
 	if cfg.KeypadLockoutAfter != 3 || cfg.KeypadLockout != 60*time.Second {
 		t.Errorf("soft lockout = %d/%s", cfg.KeypadLockoutAfter, cfg.KeypadLockout)
@@ -93,14 +93,14 @@ func TestKeypadDefaultsAndPrefix(t *testing.T) {
 func TestKeypadChannelsFromEnv(t *testing.T) {
 	t.Setenv("KEYPAD_ENABLED", "true")
 	t.Setenv("KEYPAD_PIN", "123456")
-	t.Setenv("KEYPAD_CHANNELS", "1,3")
+	t.Setenv("KEYPAD_CHANNELS", "3")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if got := strings.Join(cfg.KeypadChannels, ","); got != "1,3" {
-		t.Fatalf("KeypadChannels = %q, want 1,3", got)
+	if got := strings.Join(cfg.KeypadChannels, ","); got != "3" {
+		t.Fatalf("KeypadChannels = %q, want 3", got)
 	}
 }
 

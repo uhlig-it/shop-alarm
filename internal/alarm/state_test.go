@@ -648,7 +648,7 @@ func testKeypadCore(into *recorder) (*Core, *time.Time) {
 		KeypadEnabled:          true,
 		KeypadPIN:              "123456",
 		KeypadChannelTopic:     "werkstatt/keypad/channel",
-		KeypadChannels:         []string{"1", "2", "3"},
+		KeypadChannels:         []string{"2", "3"},
 		KeypadLockoutAfter:     3,
 		KeypadLockout:          60 * time.Second,
 		KeypadLockoutHardAfter: 6,
@@ -866,7 +866,7 @@ func TestKeypadChannelCommandForwards(t *testing.T) {
 	r := &recorder{}
 	c, _ := testKeypadCore(r)
 
-	c.Keypad(KeypadAttempt{Device: "shop", Action: "cmd:1-"})
+	c.Keypad(KeypadAttempt{Device: "shop", Action: "cmd:3-"})
 
 	if got := c.Snapshot().State; got != StateDisarmed {
 		t.Fatalf("state = %s, want disarmed", got)
@@ -875,14 +875,14 @@ func TestKeypadChannelCommandForwards(t *testing.T) {
 		t.Fatalf("publishes = %v, want 1", r.publishes)
 	}
 	p := r.publishes[0]
-	if p.topic != "werkstatt/keypad/channel" || p.payload != "1-" || p.qos != 0 || p.retained {
-		t.Fatalf("publish = %+v, want 1- on keypad/channel qos0 not retained", p)
+	if p.topic != "werkstatt/keypad/channel" || p.payload != "3-" || p.qos != 0 || p.retained {
+		t.Fatalf("publish = %+v, want 3- on keypad/channel qos0 not retained", p)
 	}
-	if got := r.keypadRes; len(got) != 1 || got[0] != "ok|disarmed|cmd:1-" {
+	if got := r.keypadRes; len(got) != 1 || got[0] != "ok|disarmed|cmd:3-" {
 		t.Fatalf("keypad result = %v", got)
 	}
-	if got := lastKeypadEvent(r); got == nil || got["action"] != "cmd:1-" || got["result"] != KeypadResultOK {
-		t.Fatalf("keypad event = %v, want cmd:1- ok", got)
+	if got := lastKeypadEvent(r); got == nil || got["action"] != "cmd:3-" || got["result"] != KeypadResultOK {
+		t.Fatalf("keypad event = %v, want cmd:3- ok", got)
 	}
 }
 
@@ -891,7 +891,7 @@ func TestKeypadChannelCommandIgnoredWhileArmed(t *testing.T) {
 	c, _ := testKeypadCore(r)
 	armAwayBaseline(c)
 
-	c.Keypad(KeypadAttempt{Action: "cmd:1-"})
+	c.Keypad(KeypadAttempt{Action: "cmd:3-"})
 
 	if got := c.Snapshot().State; got != StateArmedAway {
 		t.Fatalf("state = %s, want armed_away", got)
@@ -899,7 +899,7 @@ func TestKeypadChannelCommandIgnoredWhileArmed(t *testing.T) {
 	if len(r.publishes) != 0 {
 		t.Fatalf("publishes = %v, want none while armed", r.publishes)
 	}
-	if got := r.keypadRes; len(got) != 1 || got[0] != "ignored|armed_away|cmd:1-" {
+	if got := r.keypadRes; len(got) != 1 || got[0] != "ignored|armed_away|cmd:3-" {
 		t.Fatalf("keypad result = %v", got)
 	}
 }
@@ -907,7 +907,7 @@ func TestKeypadChannelCommandIgnoredWhileArmed(t *testing.T) {
 func TestKeypadChannelCommandInvalid(t *testing.T) {
 	r := &recorder{}
 	c, _ := testKeypadCore(r)
-	actions := []string{"cmd:9+", "cmd:1*", "cmd:1", "cmd:1-extra", "cmd:"}
+	actions := []string{"cmd:9+", "cmd:1+", "cmd:1*", "cmd:1", "cmd:1-extra", "cmd:"}
 	for _, action := range actions {
 		c.Keypad(KeypadAttempt{Action: action})
 	}
