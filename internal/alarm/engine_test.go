@@ -128,6 +128,9 @@ func testEngineConfig(t *testing.T) config.Config {
 		FrigateDetectStatusTopic:    "frigate/werkstatt/status/detect",
 		FrigateCameraName:           "werkstatt",
 		DoorTopic:                   "werkstatt/door",
+		LightTopic:                  "werkstatt/licht/hinten/cmnd",
+		PowerTopic:                  "werkstatt/strom/cmnd",
+		Blink1Topic:                 "werkstatt/blink1/cmnd",
 		BridgeStateTopic:            "$SYS/broker/connection/shop.shop/state",
 		ExitDelay:                   60 * time.Second,
 		DoorEscalation:              60 * time.Second,
@@ -651,6 +654,33 @@ func TestKeypadChannelCommandForwardsToRouter(t *testing.T) {
 	}
 	if res["result"] != "ok" || res["state"] != "disarmed" || res["action"] != "cmd:3-" {
 		t.Fatalf("result = %v, want ok/disarmed/cmd:3-", res)
+	}
+}
+
+// A trigger strobes blink1 only: powering the strip to reach the Feinstaub
+// LED would energize the workshop, which the decision owner rejected.
+func TestTriggeredStrobeUsesBlink1Only(t *testing.T) {
+	e, client, _ := newTestEngine(t)
+
+	e.controlFlash(Data{State: StateTriggered, Flashing: true})
+
+	if n := len(client.pubsOn("werkstatt/strom/cmnd")); n != 0 {
+		t.Fatalf("power publishes = %d, want 0", n)
+	}
+	blink := client.pubsOn("werkstatt/blink1/cmnd")
+	red := `{"color":{"r":255,"g":0,"b":0}}`
+	black := `{"color":{"r":0,"g":0,"b":0}}`
+	if len(blink) != 1 || blink[0].payload != red {
+		t.Fatalf("blink1 publishes = %v, want one red", blink)
+	}
+
+	e.controlFlash(Data{State: StateTriggered, Flashing: false})
+	blink = client.pubsOn("werkstatt/blink1/cmnd")
+	if len(blink) != 2 || blink[1].payload != black {
+		t.Fatalf("blink1 publishes = %v, want red then black", blink)
+	}
+	if n := len(client.pubsOn("werkstatt/strom/cmnd")); n != 0 {
+		t.Fatalf("power publishes after stop = %d, want 0", n)
 	}
 }
 

@@ -575,16 +575,13 @@ func (e *Engine) stopFlashLocked() {
 		e.flashTicker = nil
 	}
 	e.Publish(e.cfg.Blink1Topic, []byte(`{"color":{"r":0,"g":0,"b":0}}`), 0, false)
-	e.Publish(e.cfg.LightTopic, []byte("off"), 0, false)
 }
 
 func (e *Engine) strobe() {
 	if e.flashRed {
 		e.Publish(e.cfg.Blink1Topic, []byte(`{"color":{"r":255,"g":0,"b":0}}`), 0, false)
-		e.Publish(e.cfg.LightTopic, []byte("on"), 0, false)
 	} else {
 		e.Publish(e.cfg.Blink1Topic, []byte(`{"color":{"r":0,"g":0,"b":0}}`), 0, false)
-		e.Publish(e.cfg.LightTopic, []byte("off"), 0, false)
 	}
 	e.flashRed = !e.flashRed
 }

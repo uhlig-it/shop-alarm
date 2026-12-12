@@ -13,7 +13,7 @@ What to do once the alarm has triggered, and where to look when something seems 
 
 The state stays `triggered` until someone **disarms** or **re-arms** it, and the 2-minute HA pushes keep coming until then. Three different actions:
 
-* **Silence (`ACK`)** — stops the notifications and the strobe (blink1 and the room lights); the state stays `triggered` and the panel stays red. Use it while you review the footage. It also turns HA's `input_boolean.werkstatt_alarm_muted` on, which is what suppresses the HA repeats.
+* **Silence (`ACK`)** — stops the notifications and the strobe (blink1; the room light has no actuator); the state stays `triggered` and the panel stays red. Use it while you review the footage. It also turns HA's `input_boolean.werkstatt_alarm_muted` on, which is what suppresses the HA repeats.
 * **Re-arm (`REARM`)** — the quiet way out of `triggered`: state → `armed_away` in one step, Frigate stays `armed`, and **no** actor sequence runs (no lights, power strip or radio). Use it for a false or supervision alarm (camera/bridge loss) when the shop should stay armed. Re-arm from the HA button labelled "Werkstatt re-arm (REARM)", or `mosquitto_pub -t werkstatt/alarm/cmnd -m REARM`.
 * **Disarm** — resolves the episode: state → `disarmed`, everything stops, and Frigate switches to the `disarmed` profile (detect, motion and recording off — the privacy floor). The alarm is inactive until you arm it again.
 

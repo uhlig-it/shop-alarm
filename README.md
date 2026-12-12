@@ -54,6 +54,7 @@ STATE_FILE=/var/lib/shop-alarm/state.json HEALTH_ADDR=:9101 \
 * `<prefix>/keypad/result` — `{"result":"ok|denied|locked|blocked|ignored|invalid","state":"…","action":"…"}` (not retained)
 * `<prefix>/keypad/available` — reader availability via MQTT LWT; drives the `keypad` attribute and the `keypad_offline` fault
 * `<prefix>/keypad/channel` — raw `<channel><sign>` forwarded to `mqtt-router` while disarmed (QoS 0, not retained)
+* `<prefix>/blink1/cmnd` — the triggered strobe: red/black every `FLASH_INTERVAL`, driving the blink(1) on the shop Pi over the bridge. The room light has no actuator and the strip stays off while armed, so the stick is the only strobe (ADR 0007).
 * `frigate/profile/set` — `armed`/`disarmed` (reconciliation + switching)
 * supervision inputs: `frigate/available`, `frigate/<cam>/detect/state`, `/recordings/state`, `/status/detect`, `frigate/reviews`, `frigate/profile/state`, `$SYS/broker/connection/<remote>/state`
 
