@@ -59,10 +59,38 @@
 input_boolean:
   werkstatt_alarm_muted:
     name: Werkstatt Alarm Muted
+  werkstatt_alarm_silenced:
+    name: Werkstatt Alarm Silenced
 
 input_text:
   werkstatt_alarm_last_fault:
     name: Werkstatt Alarm Last Fault
+
+# Emergency silence for a flapping alarm: the silenced helper gates every
+# notification automation above and is only cleared by hand, so a REARM/DISARM
+# transition or a fresh trigger cannot turn pushes back on. The silence script
+# also sends ACK to stop the strobe (a no-op when not triggered).
+script:
+  werkstatt_alarm_silence:
+    alias: "Werkstatt Alarm: silence everything"
+    icon: mdi:bell-off
+    mode: single
+    sequence:
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.werkstatt_alarm_silenced
+      - action: mqtt.publish
+        data:
+          topic: werkstatt/alarm/cmnd
+          payload: ACK
+  werkstatt_alarm_unsilence:
+    alias: "Werkstatt Alarm: resume notifications"
+    icon: mdi:bell-ring
+    mode: single
+    sequence:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.werkstatt_alarm_silenced
 
 automation:
   - id: werkstatt_alarm_triggered_notify
@@ -80,6 +108,9 @@ automation:
         state: triggered
       - condition: state
         entity_id: input_boolean.werkstatt_alarm_muted
+        state: "off"
+      - condition: state
+        entity_id: input_boolean.werkstatt_alarm_silenced
         state: "off"
     variables:
       # `trigger` (the alarm event source) is published by shop-alarm and is the
@@ -123,6 +154,9 @@ automation:
       - platform: mqtt
         topic: werkstatt/alarm/events
     condition:
+      - condition: state
+        entity_id: input_boolean.werkstatt_alarm_silenced
+        state: "off"
       - condition: template
         value_template: "{{ trigger.payload_json.type | default('') == 'arming_door_open' }}"
     action:
@@ -145,6 +179,9 @@ automation:
       - platform: mqtt
         topic: werkstatt/alarm/fault
     condition:
+      - condition: state
+        entity_id: input_boolean.werkstatt_alarm_silenced
+        state: "off"
       - condition: not
         conditions:
           - condition: state
@@ -202,6 +239,9 @@ automation:
       - platform: mqtt
         topic: werkstatt/alarm/events
     condition:
+      - condition: state
+        entity_id: input_boolean.werkstatt_alarm_silenced
+        state: "off"
       - condition: template
         value_template: >-
           {{ trigger.payload_json.type | default('') == 'keypad'
@@ -230,6 +270,9 @@ automation:
       - platform: mqtt
         topic: werkstatt/alarm/events
     condition:
+      - condition: state
+        entity_id: input_boolean.werkstatt_alarm_silenced
+        state: "off"
       - condition: template
         value_template: >-
           {{ trigger.payload_json.type | default('') == 'keypad'
@@ -254,6 +297,10 @@ automation:
       - platform: mqtt
         topic: werkstatt/keypad/available
         payload: offline
+    condition:
+      - condition: state
+        entity_id: input_boolean.werkstatt_alarm_silenced
+        state: "off"
     action:
       - action: [[ shop_alarm_ha_critical_notify_service ]]
         continue_on_error: true

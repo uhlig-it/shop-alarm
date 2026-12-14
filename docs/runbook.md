@@ -17,6 +17,15 @@ The state stays `triggered` until someone **disarms** or **re-arms** it, and the
 * **Re-arm (`REARM`)** — the quiet way out of `triggered`: state → `armed_away` in one step, Frigate stays `armed`, and **no** actor sequence runs (no lights, power strip or radio). Use it for a false or supervision alarm (camera/bridge loss) when the shop should stay armed. Re-arm from the HA button labelled "Werkstatt re-arm (REARM)", or `mosquitto_pub -t werkstatt/alarm/cmnd -m REARM`.
 * **Disarm** — resolves the episode: state → `disarmed`, everything stops, and Frigate switches to the `disarmed` profile (detect, motion and recording off — the privacy floor). The alarm is inactive until you arm it again.
 
+### Silence everything while a loop is flapping
+
+When the alarm keeps re-triggering (for example `camera_loss` while Frigate cannot reach the shop), `ACK` alone is not enough: a `REARM` or `DISARM` clears `input_boolean.werkstatt_alarm_muted`, and the next trigger pushes again. Use the persistent silence instead:
+
+* **In the Home Assistant app:** run the script `script.werkstatt_alarm_silence` ("Werkstatt Alarm: silence everything"). It sets `input_boolean.werkstatt_alarm_silenced`, which gates every workshop-alarm push automation, and sends `ACK` to stop the strobe. `script.werkstatt_alarm_unsilence` clears the flag when the incident is over.
+* From HA Developer Tools → Actions: `script.turn_on`, target `script.werkstatt_alarm_silence`.
+* Put `script.werkstatt_alarm_silence` on a dashboard or in an iOS widget/shortcut for one-tap access. The `input_boolean.werkstatt_alarm_silenced` switch works too if you only need to toggle the kill switch.
+* This silences notifications without changing the alarm state; disarm or re-arm separately once the cause is fixed.
+
 ### Silence without disarming (`ACK`)
 
 * **In the Home Assistant app: the button `button.werkstatt_shop_alarm_werkstatt_silence_ack`, labelled "Werkstatt silence (ACK)".** It is available only while the alarm is `triggered` (greyed out otherwise), so it cannot be pressed by accident. Put it on a dashboard, or into an iOS widget/shortcut, for one-tap access.
