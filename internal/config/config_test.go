@@ -6,9 +6,11 @@ import (
 	"time"
 )
 
-func TestKeypadDisabledNeedsNoPIN(t *testing.T) {
+const testSignerKey = "shop-keypad=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+func TestKeypadDisabledNeedsNoSignerKeys(t *testing.T) {
 	t.Setenv("KEYPAD_ENABLED", "")
-	t.Setenv("KEYPAD_PIN", "")
+	t.Setenv("SIGNER_KEYS", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -17,45 +19,60 @@ func TestKeypadDisabledNeedsNoPIN(t *testing.T) {
 	if cfg.KeypadEnabled {
 		t.Fatal("keypad should be disabled by default")
 	}
+	if len(cfg.SignerKeys) != 0 {
+		t.Fatalf("SignerKeys = %v, want empty", cfg.SignerKeys)
+	}
 }
 
-func TestKeypadEnabledRequiresValidPIN(t *testing.T) {
+func TestKeypadEnabledRequiresSignerKeys(t *testing.T) {
+	t.Setenv("KEYPAD_ENABLED", "true")
+	t.Setenv("SIGNER_KEYS", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() error = nil, want an error when SIGNER_KEYS is empty")
+	}
+
+	t.Setenv("SIGNER_KEYS", testSignerKey)
+	if _, err := Load(); err != nil {
+		t.Fatalf("Load() error = %v, want nil", err)
+	}
+}
+
+func TestSignerKeysParsing(t *testing.T) {
 	cases := []struct {
 		name string
-		pin  string
+		raw  string
 		ok   bool
 	}{
-		{"missing", "", false},
-		{"too short", "12345", false},
-		{"non-numeric", "12345a", false},
-		{"space", "123 456", false},
-		{"six digits", "123456", true},
-		{"long digits", "1234567890", true},
+		{"single", testSignerKey, true},
+		{"two", testSignerKey + ",ha=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", true},
+		{"empty", "", true},
+		{"missing equals", "shop-keypad", false},
+		{"bad key id", "shop keypad=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", false},
+		{"bad base64", "shop-keypad=not-base64!", false},
+		{"short key", "shop-keypad=AAAA", false},
+		{"duplicate id", testSignerKey + "," + testSignerKey, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("KEYPAD_ENABLED", "true")
-			t.Setenv("KEYPAD_PIN", tc.pin)
-			_, err := Load()
+			_, err := parseSignerKeys(tc.raw)
 			if tc.ok && err != nil {
-				t.Fatalf("Load() error = %v, want nil", err)
+				t.Fatalf("parseSignerKeys() error = %v, want nil", err)
 			}
 			if !tc.ok && err == nil {
-				t.Fatal("Load() error = nil, want an error")
-			}
-			if !tc.ok && err != nil && stringContains(err.Error(), tc.pin) && tc.pin != "" {
-				t.Fatalf("validation error leaks the PIN: %q", err)
+				t.Fatal("parseSignerKeys() error = nil, want an error")
 			}
 		})
 	}
 }
 
-func TestKeypadDefaultsAndPrefix(t *testing.T) {
+func TestSignedCommandDefaultsAndPrefix(t *testing.T) {
 	t.Setenv("KEYPAD_ENABLED", "true")
-	t.Setenv("KEYPAD_PIN", "123456")
+	t.Setenv("SIGNER_KEYS", testSignerKey)
 	t.Setenv("TOPIC_PREFIX", "werkstatt")
-	t.Setenv("KEYPAD_TOPIC", "")
-	t.Setenv("KEYPAD_RESULT_TOPIC", "")
+	t.Setenv("CHALLENGE_REQUEST_TOPIC", "")
+	t.Setenv("CHALLENGE_TOPIC", "")
+	t.Setenv("PROOF_TOPIC", "")
+	t.Setenv("RESULT_TOPIC", "")
 	t.Setenv("KEYPAD_AVAILABLE_TOPIC", "")
 	t.Setenv("KEYPAD_CHANNEL_TOPIC", "")
 	t.Setenv("KEYPAD_CHANNELS", "")
@@ -64,11 +81,17 @@ func TestKeypadDefaultsAndPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.KeypadTopic != "werkstatt/keypad/input" {
-		t.Errorf("KeypadTopic = %q", cfg.KeypadTopic)
+	if cfg.ChallengeRequestTopic != "werkstatt/alarm/challenge/request" {
+		t.Errorf("ChallengeRequestTopic = %q", cfg.ChallengeRequestTopic)
 	}
-	if cfg.KeypadResultTopic != "werkstatt/keypad/result" {
-		t.Errorf("KeypadResultTopic = %q", cfg.KeypadResultTopic)
+	if cfg.ChallengeTopic != "werkstatt/alarm/challenge" {
+		t.Errorf("ChallengeTopic = %q", cfg.ChallengeTopic)
+	}
+	if cfg.ProofTopic != "werkstatt/alarm/proof" {
+		t.Errorf("ProofTopic = %q", cfg.ProofTopic)
+	}
+	if cfg.ResultTopic != "werkstatt/alarm/result" {
+		t.Errorf("ResultTopic = %q", cfg.ResultTopic)
 	}
 	if cfg.KeypadAvailableTopic != "werkstatt/keypad/available" {
 		t.Errorf("KeypadAvailableTopic = %q", cfg.KeypadAvailableTopic)
@@ -79,11 +102,14 @@ func TestKeypadDefaultsAndPrefix(t *testing.T) {
 	if got := strings.Join(cfg.KeypadChannels, ","); got != "2,3" {
 		t.Errorf("KeypadChannels = %q, want 2,3", got)
 	}
-	if cfg.KeypadLockoutAfter != 3 || cfg.KeypadLockout != 60*time.Second {
-		t.Errorf("soft lockout = %d/%s", cfg.KeypadLockoutAfter, cfg.KeypadLockout)
+	if cfg.ChallengeTTL != 30*time.Second {
+		t.Errorf("ChallengeTTL = %s", cfg.ChallengeTTL)
 	}
-	if cfg.KeypadLockoutHardAfter != 6 || cfg.KeypadLockoutHard != 5*time.Minute {
-		t.Errorf("hard lockout = %d/%s", cfg.KeypadLockoutHardAfter, cfg.KeypadLockoutHard)
+	if cfg.ChallengeRateLimit != 10 || cfg.ChallengeRateWindow != 60*time.Second {
+		t.Errorf("challenge rate = %d/%s", cfg.ChallengeRateLimit, cfg.ChallengeRateWindow)
+	}
+	if cfg.ProofFailureLimit != 10 || cfg.ProofFailureWindow != 60*time.Second {
+		t.Errorf("proof failure rate = %d/%s", cfg.ProofFailureLimit, cfg.ProofFailureWindow)
 	}
 	if cfg.KeypadOfflineGrace != 60*time.Second {
 		t.Errorf("offline grace = %s", cfg.KeypadOfflineGrace)
@@ -92,7 +118,7 @@ func TestKeypadDefaultsAndPrefix(t *testing.T) {
 
 func TestKeypadChannelsFromEnv(t *testing.T) {
 	t.Setenv("KEYPAD_ENABLED", "true")
-	t.Setenv("KEYPAD_PIN", "123456")
+	t.Setenv("SIGNER_KEYS", testSignerKey)
 	t.Setenv("KEYPAD_CHANNELS", "3")
 
 	cfg, err := Load()
@@ -102,8 +128,4 @@ func TestKeypadChannelsFromEnv(t *testing.T) {
 	if got := strings.Join(cfg.KeypadChannels, ","); got != "3" {
 		t.Fatalf("KeypadChannels = %q, want 3", got)
 	}
-}
-
-func stringContains(haystack, needle string) bool {
-	return strings.Contains(haystack, needle)
 }

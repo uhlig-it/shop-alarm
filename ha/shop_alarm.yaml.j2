@@ -30,13 +30,13 @@
 #     interruption_level, tag) are gone in current HA (2026.9).
 #
 # Entities (after the panel rename on 2026-09-22):
-#   alarm_control_panel.werkstatt   the MQTT alarm panel (was werkstatt_werkstatt)
-#   button.werkstatt_alarm_ack      "Werkstatt silence (ACK)" — discovery by
-#     shop-alarm, available only while triggered; silences the notifications and
-#     the strobe without disarming (the panel card has only Arm away / Disarm).
-#   button.werkstatt_alarm_rearm    "Werkstatt re-arm (REARM)" — discovery by
-#     shop-alarm, available only while triggered; returns triggered -> armed_away
-#     in one step without the disarm actor sequence (no lights/power/radio).
+#   alarm_control_panel.werkstatt   the MQTT alarm panel (state/attributes only;
+#     ADR 0009 removed its unsigned command_topic)
+#   script.werkstatt_alarm_arm / _disarm / _ack / _rearm
+#     the signed-command front ends: each calls the shop-alarm local command
+#     endpoint (POST http://localhost:9101/command with a bearer token) over
+#     the trusted local path. The NFC tags and the panel/dashboard buttons use
+#     these scripts; the alarm never accepts plaintext MQTT commands anymore.
 #
 # Fault reasons on werkstatt/alarm/fault (oldest active fault, retained JSON):
 #   preconditions (Arming refused), profile_mismatch, bridge_down,
@@ -56,6 +56,20 @@
 #   [[ shop_alarm_ha_frigate_url ]]              Frigate UI base URL
 #   [[ shop_alarm_ha_nfc_outside_tag_id ]]       outside tag (disarm)
 #   [[ shop_alarm_ha_nfc_inside_tag_id ]]        inside tag (arm away)
+#   [[ shop_alarm_ha_command_url ]]              local command endpoint
+#   [[ shop_alarm_ha_command_token ]]            bearer token for it
+
+# ADR 0009: the trusted local path for Home Assistant on opus. The token is a
+# vault secret and is never exposed through MQTT.
+rest_command:
+  werkstatt_alarm_command:
+    url: "[[ shop_alarm_ha_command_url ]]"
+    method: POST
+    headers:
+      Authorization: "Bearer [[ shop_alarm_ha_command_token ]]"
+      Content-Type: application/json
+    payload: '{"action":"{{ command_action }}"}'
+
 input_boolean:
   werkstatt_alarm_muted:
     name: Werkstatt Alarm Muted
@@ -71,6 +85,38 @@ input_text:
 # transition or a fresh trigger cannot turn pushes back on. The silence script
 # also sends ACK to stop the strobe (a no-op when not triggered).
 script:
+  werkstatt_alarm_arm:
+    alias: "Werkstatt Alarm: arm away"
+    icon: mdi:shield-lock
+    mode: single
+    sequence:
+      - action: rest_command.werkstatt_alarm_command
+        data:
+          command_action: ARM_AWAY
+  werkstatt_alarm_disarm:
+    alias: "Werkstatt Alarm: disarm"
+    icon: mdi:shield-off
+    mode: single
+    sequence:
+      - action: rest_command.werkstatt_alarm_command
+        data:
+          command_action: DISARM
+  werkstatt_alarm_ack:
+    alias: "Werkstatt Alarm: silence (ACK)"
+    icon: mdi:bell-off
+    mode: single
+    sequence:
+      - action: rest_command.werkstatt_alarm_command
+        data:
+          command_action: ACK
+  werkstatt_alarm_rearm:
+    alias: "Werkstatt Alarm: re-arm (REARM)"
+    icon: mdi:shield-refresh
+    mode: single
+    sequence:
+      - action: rest_command.werkstatt_alarm_command
+        data:
+          command_action: REARM
   werkstatt_alarm_silence:
     alias: "Werkstatt Alarm: silence everything"
     icon: mdi:bell-off
@@ -79,10 +125,9 @@ script:
       - action: input_boolean.turn_on
         target:
           entity_id: input_boolean.werkstatt_alarm_silenced
-      - action: mqtt.publish
+      - action: rest_command.werkstatt_alarm_command
         data:
-          topic: werkstatt/alarm/cmnd
-          payload: ACK
+          command_action: ACK
   werkstatt_alarm_unsilence:
     alias: "Werkstatt Alarm: resume notifications"
     icon: mdi:bell-ring
@@ -319,9 +364,10 @@ automation:
   - id: werkstatt_alarm_ack_mute
     alias: "Werkstatt Alarm: ACK silences repeats, resolve unmutes"
     trigger:
+      # ADR 0009: the audit event carries the signed ACK result (the unsigned
+      # cmnd topic is no longer accepted).
       - platform: mqtt
-        topic: werkstatt/alarm/cmnd
-        payload: ACK
+        topic: werkstatt/alarm/events
         id: ack
       # Any exit from triggered re-mutes the push path: DISARM (-> disarmed) or
       # REARM (-> armed_away).
@@ -337,6 +383,11 @@ automation:
           - conditions:
               - condition: trigger
                 id: ack
+              - condition: template
+                value_template: >-
+                  {{ trigger.payload_json.type | default('') == 'command'
+                     and trigger.payload_json.details.action | default('') == 'ACK'
+                     and trigger.payload_json.details.result | default('') == 'ok' }}
               # Only while actually triggered: a stray ACK (a second press, a
               # manual mqtt.publish) must not mute the *next* alarm. shop-alarm
               # keeps the state `triggered` on ACK, so this holds.
@@ -385,9 +436,7 @@ automation:
           - pending
           - triggered
     action:
-      - action: alarm_control_panel.alarm_disarm
-        target:
-          entity_id: alarm_control_panel.werkstatt
+      - action: script.werkstatt_alarm_disarm
 
   - id: werkstatt_nfc_inside_arm
     alias: "Werkstatt Alarm: inside NFC tag arms away"
@@ -403,6 +452,4 @@ automation:
         entity_id: alarm_control_panel.werkstatt
         state: disarmed
     action:
-      - action: alarm_control_panel.alarm_arm_away
-        target:
-          entity_id: alarm_control_panel.werkstatt
+      - action: script.werkstatt_alarm_arm

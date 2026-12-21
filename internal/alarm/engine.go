@@ -24,9 +24,12 @@ type topics struct {
 	attributes string
 	cmdPrefix  string // <root>/pir/# wildcard root
 	audio      string // Frigate audio wildcard
-	keypadIn   string // reader -> opus completed attempt
-	keypadOut  string // opus -> reader attempt result
 	keypadLWT  string // reader retained availability
+
+	challengeReq string // signer -> alarm: challenge request
+	challenge    string // alarm -> signer: nonce and expiry
+	proof        string // signer -> alarm: signed envelope
+	result       string // alarm -> signer: command result / rejection
 }
 
 // Engine wires the alarm Core to MQTT: subscriptions, retained publishes,
@@ -63,6 +66,20 @@ type Engine struct {
 
 // NewEngine builds the engine; an existing state file is loaded up front.
 func NewEngine(cfg config.Config, client mqtt.Client, core *Core, m *metrics.Recorder) *Engine {
+	// Signed command topics derive from TopicRoot when a caller constructs the
+	// config directly (tests, embedded use).
+	if cfg.ChallengeRequestTopic == "" {
+		cfg.ChallengeRequestTopic = cfg.TopicRoot + "/alarm/challenge/request"
+	}
+	if cfg.ChallengeTopic == "" {
+		cfg.ChallengeTopic = cfg.TopicRoot + "/alarm/challenge"
+	}
+	if cfg.ProofTopic == "" {
+		cfg.ProofTopic = cfg.TopicRoot + "/alarm/proof"
+	}
+	if cfg.ResultTopic == "" {
+		cfg.ResultTopic = cfg.TopicRoot + "/alarm/result"
+	}
 	e := &Engine{
 		cfg:     cfg,
 		client:  client,
@@ -70,17 +87,19 @@ func NewEngine(cfg config.Config, client mqtt.Client, core *Core, m *metrics.Rec
 		metrics: m,
 		timers:  make(map[string]*time.Timer),
 		t: topics{
-			state:      cfg.TopicRoot + "/alarm/state",
-			cmd:        cfg.TopicRoot + "/alarm/cmnd",
-			fault:      cfg.TopicRoot + "/alarm/fault",
-			available:  cfg.TopicRoot + "/alarm/available",
-			events:     cfg.TopicRoot + "/alarm/events",
-			attributes: cfg.TopicRoot + "/alarm/attributes",
-			cmdPrefix:  cfg.TopicRoot,
-			audio:      cfg.FrigateAudioTopicPrefix,
-			keypadIn:   cfg.KeypadTopic,
-			keypadOut:  cfg.KeypadResultTopic,
-			keypadLWT:  cfg.KeypadAvailableTopic,
+			state:        cfg.TopicRoot + "/alarm/state",
+			cmd:          cfg.TopicRoot + "/alarm/cmnd",
+			fault:        cfg.TopicRoot + "/alarm/fault",
+			available:    cfg.TopicRoot + "/alarm/available",
+			events:       cfg.TopicRoot + "/alarm/events",
+			attributes:   cfg.TopicRoot + "/alarm/attributes",
+			cmdPrefix:    cfg.TopicRoot,
+			audio:        cfg.FrigateAudioTopicPrefix,
+			keypadLWT:    cfg.KeypadAvailableTopic,
+			challengeReq: cfg.ChallengeRequestTopic,
+			challenge:    cfg.ChallengeTopic,
+			proof:        cfg.ProofTopic,
+			result:       cfg.ResultTopic,
 		},
 	}
 	if d, err := LoadState(cfg.StateFile); err == nil {
@@ -128,6 +147,8 @@ func (e *Engine) subscribe() {
 		qos   byte
 	}{
 		{e.t.cmd, 1},
+		{e.t.challengeReq, 1},
+		{e.t.proof, 1},
 		{e.cfg.DoorTopic, 1},
 		{e.t.cmdPrefix + "/pir/#", 1},
 		{e.cfg.FrigateReviewsTopic, 1},
@@ -152,16 +173,10 @@ func (e *Engine) subscribe() {
 		}{pattern, 0})
 	}
 	if e.cfg.KeypadEnabled {
-		subs = append(subs,
-			struct {
-				topic string
-				qos   byte
-			}{e.t.keypadIn, 1},
-			struct {
-				topic string
-				qos   byte
-			}{e.t.keypadLWT, 1},
-		)
+		subs = append(subs, struct {
+			topic string
+			qos   byte
+		}{e.t.keypadLWT, 1})
 	}
 	for _, s := range subs {
 		tok := e.client.Subscribe(s.topic, s.qos, e.onMessage)
@@ -310,23 +325,33 @@ func (e *Engine) Attributes(a Attributes) {
 	e.Publish(e.t.attributes, b, 0, true)
 }
 
-// KeypadResult publishes one attempt outcome on the keypad result topic. It is
-// not retained: the reader only needs the live feedback for its LED.
-func (e *Engine) KeypadResult(result, state, action string) {
+// Challenge publishes one challenge response to a signer. Not retained: a
+// challenge is single-use and short-lived.
+func (e *Engine) Challenge(c ChallengeMessage) {
 	if !e.isReady() {
 		return
 	}
-	e.metrics.KeypadAttempt(result)
-	b, err := json.Marshal(map[string]string{
-		"result": result,
-		"state":  state,
-		"action": action,
-	})
+	b, err := json.Marshal(c)
 	if err != nil {
-		slog.Error("keypad result marshal failed", "error", err)
+		slog.Error("challenge marshal failed", "error", err)
 		return
 	}
-	e.Publish(e.t.keypadOut, b, 1, false)
+	e.Publish(e.t.challenge, b, 1, false)
+}
+
+// CommandResult publishes one signed command outcome (or rejection) on the
+// result topic. It is not retained: signers only need the live feedback.
+func (e *Engine) CommandResult(r CommandResult) {
+	if !e.isReady() {
+		return
+	}
+	e.metrics.KeypadAttempt(r.Result)
+	b, err := json.Marshal(r)
+	if err != nil {
+		slog.Error("command result marshal failed", "error", err)
+		return
+	}
+	e.Publish(e.t.result, b, 1, false)
 }
 
 func (e *Engine) Flash(on bool) {
@@ -599,7 +624,15 @@ func (e *Engine) onMessage(_ mqtt.Client, msg mqtt.Message) {
 
 	switch {
 	case topic == e.t.cmd:
-		e.core.Command(payload)
+		e.core.UnsignedCommand(payload)
+	case topic == e.t.challengeReq:
+		if e.isReady() {
+			e.core.ChallengeRequest(msg.Payload())
+		}
+	case topic == e.t.proof:
+		if e.isReady() {
+			e.core.Proof(msg.Payload())
+		}
 	case topic == e.cfg.DoorTopic:
 		e.core.Door(payload == "opened")
 		e.metrics.SetDoor(payload == "opened")
@@ -632,8 +665,6 @@ func (e *Engine) onMessage(_ mqtt.Client, msg mqtt.Message) {
 		e.core.BridgeState(payload == "1")
 		e.metrics.SetBridge(payload == "1")
 		e.supervision()
-	case e.cfg.KeypadEnabled && topic == e.t.keypadIn:
-		e.handleKeypad(payload)
 	case e.cfg.KeypadEnabled && topic == e.t.keypadLWT:
 		e.handleKeypadAvailable(payload)
 	// The audio subscription is a wildcard: keep it after the exact-topic
@@ -646,25 +677,6 @@ func (e *Engine) onMessage(_ mqtt.Client, msg mqtt.Message) {
 			e.core.SensorAvailable(topic, payload == "online")
 		}
 	}
-}
-
-// handleKeypad decodes one completed attempt and hands it to the core policy.
-// A malformed message is treated as a missing action (invalid) rather than
-// dropped, so a broken reader is visible in the audit stream. The payload is
-// never logged: it carries the PIN.
-func (e *Engine) handleKeypad(payload string) {
-	// Before bootstrap the machine has no settled state and its side effects
-	// are dropped; ignore the attempt rather than changing state invisibly.
-	if !e.isReady() {
-		return
-	}
-	var a KeypadAttempt
-	if err := json.Unmarshal([]byte(payload), &a); err != nil {
-		slog.Warn("unparsable keypad input", "error", err)
-		e.core.Keypad(KeypadAttempt{})
-		return
-	}
-	e.core.Keypad(a)
 }
 
 // handleKeypadAvailable records the reader's availability and raises the
@@ -802,12 +814,12 @@ func (e *Engine) handleReview(payload string) {
 
 // ---- HA discovery ------------------------------------------------------
 
-// publishDiscovery registers the alarm control panel, an ACK button and a
-// re-arm button via MQTT discovery. The panel needs extra entities for ACK and
-// REARM: HA's MQTT alarm panel has no such state, so its card offers only Arm
-// away / Disarm, and neither silencing a triggered alarm without disarming
-// (2026-09-24) nor returning to armed without the disarm actor sequence
-// (2026-10-10) had a UI verb.
+// publishDiscovery registers the alarm control panel via MQTT discovery. Since
+// ADR 0009 the panel is state-only: commands need a signed proof or the local
+// trusted path, so the panel has no command_topic and Home Assistant drives
+// arm/disarm/ACK/REARM through its rest_command scripts. The two earlier
+// discovery buttons (ACK, REARM) published unsigned commands; their retained
+// discovery configs are cleared so stale buttons disappear.
 func (e *Engine) publishDiscovery() {
 	device := map[string]any{
 		"identifiers":  []string{"werkstatt_alarm"},
@@ -819,51 +831,21 @@ func (e *Engine) publishDiscovery() {
 		"name":                  "Werkstatt",
 		"unique_id":             "werkstatt_alarm",
 		"state_topic":           e.t.state,
-		"command_topic":         e.t.cmd,
 		"availability_topic":    e.t.available,
 		"payload_available":     "online",
 		"payload_not_available": "offline",
 		"json_attributes_topic": e.t.attributes,
-		"payload_arm_away":      CmdArmAway,
-		"payload_disarm":        CmdDisarm,
-		"supported_features":    []string{"arm_away"},
 		"qos":                   1,
-		"device":                device,
-	}
-	// The button is only available while the alarm is triggered, so a press
-	// cannot arrive when there is nothing to silence (an ACK outside an alarm
-	// would mute the *next* one via the HA ACK automation).
-	ack := map[string]any{
-		"name":                  "Werkstatt silence (ACK)",
-		"unique_id":             "werkstatt_alarm_ack",
-		"command_topic":         e.t.cmd,
-		"payload_press":         CmdAck,
-		"availability_topic":    e.t.state,
-		"payload_available":     string(StateTriggered),
-		"payload_not_available": string(StateDisarmed),
-		"qos":                   1,
-		"icon":                  "mdi:bell-off",
-		"device":                device,
-	}
-	// REARM resolves a triggered alarm back to armed_away in one step without
-	// running the disarm actor sequence (no lights/power/radio). Same
-	// triggered-only gating as ACK: a press cannot arrive when there is nothing
-	// to clear.
-	rearm := map[string]any{
-		"name":                  "Werkstatt re-arm (REARM)",
-		"unique_id":             "werkstatt_alarm_rearm",
-		"command_topic":         e.t.cmd,
-		"payload_press":         CmdRearm,
-		"availability_topic":    e.t.state,
-		"payload_available":     string(StateTriggered),
-		"payload_not_available": string(StateDisarmed),
-		"qos":                   1,
-		"icon":                  "mdi:shield-refresh",
 		"device":                device,
 	}
 	e.publishDiscoveryEntity("alarm_control_panel", "werkstatt_alarm", panel)
-	e.publishDiscoveryEntity("button", "werkstatt_alarm_ack", ack)
-	e.publishDiscoveryEntity("button", "werkstatt_alarm_rearm", rearm)
+	e.clearDiscoveryEntity("button", "werkstatt_alarm_ack")
+	e.clearDiscoveryEntity("button", "werkstatt_alarm_rearm")
+}
+
+func (e *Engine) clearDiscoveryEntity(component, objectID string) {
+	topic := e.cfg.DiscoveryPrefix + "/" + component + "/" + objectID + "/config"
+	e.Publish(topic, []byte{}, 0, true)
 }
 
 func (e *Engine) publishDiscoveryEntity(component, objectID string, payload map[string]any) {

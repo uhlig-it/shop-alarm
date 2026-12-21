@@ -3,6 +3,8 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"strconv"
@@ -46,21 +48,33 @@ type Config struct {
 	RadioTopic  string // radio / SwitchBot command topic
 	Blink1Topic string // blink(1) RGB LED command topic
 
-	// Keypad entry (ADR 0003, ADR 0006). The keypad reader on the untrusted shop
-	// Pi only forwards completed attempts; the PIN and the action policy live
-	// here on opus.
-	KeypadEnabled          bool
-	KeypadPIN              string   // never logged; digits only, at least six
-	KeypadTopic            string   // reader -> opus, completed attempt JSON
-	KeypadResultTopic      string   // opus -> reader, per-attempt result JSON
-	KeypadAvailableTopic   string   // reader -> opus, retained online/offline
-	KeypadChannelTopic     string   // opus -> mqtt-router, raw <channel><sign>
-	KeypadChannels         []string // allowed channel digits, e.g. 2,3
-	KeypadLockoutAfter     int      // failures before the first lockout
-	KeypadLockout          time.Duration
-	KeypadLockoutHardAfter int // failures before the long lockout
-	KeypadLockoutHard      time.Duration
-	KeypadOfflineGrace     time.Duration // offline -> keypad_offline fault grace
+	// Signed commands (ADR 0009). Signers (the keypad reader, an operator tool,
+	// a future HA signer) request a single-use challenge and publish an Ed25519
+	// proof over the canonical envelope. The alarm stores only public keys.
+	SignerKeys            map[string]ed25519.PublicKey
+	ChallengeRequestTopic string
+	ChallengeTopic        string
+	ProofTopic            string
+	ResultTopic           string
+	ChallengeTTL          time.Duration
+	ChallengeRateLimit    int
+	ChallengeRateWindow   time.Duration
+	ProofFailureLimit     int
+	ProofFailureWindow    time.Duration
+
+	// Trusted local command path for Home Assistant on opus (ADR 0009): the
+	// POST /command endpoint on the health listener requires this bearer token.
+	// Empty disables the endpoint.
+	CommandHTTPToken string
+
+	// Keypad-specific wiring (ADR 0003, ADR 0006). The PIN verifier and signing
+	// key live on the keypad host now; the alarm only tracks reader availability
+	// and forwards signed channel commands to mqtt-router.
+	KeypadEnabled        bool
+	KeypadAvailableTopic string        // reader -> opus, retained online/offline
+	KeypadChannelTopic   string        // opus -> mqtt-router, raw <channel><sign>
+	KeypadChannels       []string      // allowed channel digits, e.g. 2,3
+	KeypadOfflineGrace   time.Duration // offline -> keypad_offline fault grace
 
 	// Timing
 	ExitDelay              time.Duration // arm -> door-closed-or-arm deadline
@@ -138,10 +152,13 @@ func Load() (Config, error) {
 		RadioTopic:  env("RADIO_TOPIC", root+"/radio/cmnd"),
 		Blink1Topic: env("BLINK1_TOPIC", root+"/blink1/cmnd"),
 
+		ChallengeRequestTopic: env("CHALLENGE_REQUEST_TOPIC", root+"/alarm/challenge/request"),
+		ChallengeTopic:        env("CHALLENGE_TOPIC", root+"/alarm/challenge"),
+		ProofTopic:            env("PROOF_TOPIC", root+"/alarm/proof"),
+		ResultTopic:           env("RESULT_TOPIC", root+"/alarm/result"),
+		CommandHTTPToken:      os.Getenv("COMMAND_HTTP_TOKEN"),
+
 		KeypadEnabled:        boolEnv("KEYPAD_ENABLED"),
-		KeypadPIN:            os.Getenv("KEYPAD_PIN"),
-		KeypadTopic:          env("KEYPAD_TOPIC", root+"/keypad/input"),
-		KeypadResultTopic:    env("KEYPAD_RESULT_TOPIC", root+"/keypad/result"),
 		KeypadAvailableTopic: env("KEYPAD_AVAILABLE_TOPIC", root+"/keypad/available"),
 		KeypadChannelTopic:   env("KEYPAD_CHANNEL_TOPIC", root+"/keypad/channel"),
 		KeypadChannels:       listEnvDefault("KEYPAD_CHANNELS", "2", "3"),
@@ -195,43 +212,78 @@ func Load() (Config, error) {
 	if cfg.StatsFailThreshold, err = intEnv("STATS_FAIL_THRESHOLD", 3); err != nil {
 		return Config{}, err
 	}
-	if cfg.KeypadLockoutAfter, err = intEnv("KEYPAD_LOCKOUT_AFTER", 3); err != nil {
+	if cfg.ChallengeTTL, err = dur("CHALLENGE_TTL", 30*time.Second); err != nil {
 		return Config{}, err
 	}
-	if cfg.KeypadLockout, err = dur("KEYPAD_LOCKOUT", 60*time.Second); err != nil {
+	if cfg.ChallengeRateLimit, err = intEnv("CHALLENGE_RATE_LIMIT", 10); err != nil {
 		return Config{}, err
 	}
-	if cfg.KeypadLockoutHardAfter, err = intEnv("KEYPAD_LOCKOUT_HARD_AFTER", 6); err != nil {
+	if cfg.ChallengeRateWindow, err = dur("CHALLENGE_RATE_WINDOW", 60*time.Second); err != nil {
 		return Config{}, err
 	}
-	if cfg.KeypadLockoutHard, err = dur("KEYPAD_LOCKOUT_HARD", 5*time.Minute); err != nil {
+	if cfg.ProofFailureLimit, err = intEnv("PROOF_FAILURE_LIMIT", 10); err != nil {
+		return Config{}, err
+	}
+	if cfg.ProofFailureWindow, err = dur("PROOF_FAILURE_WINDOW", 60*time.Second); err != nil {
 		return Config{}, err
 	}
 	if cfg.KeypadOfflineGrace, err = dur("KEYPAD_OFFLINE_GRACE", 60*time.Second); err != nil {
 		return Config{}, err
 	}
 
-	if cfg.KeypadEnabled {
-		if err := validateKeypadPIN(cfg.KeypadPIN); err != nil {
-			return Config{}, err
-		}
+	if cfg.SignerKeys, err = parseSignerKeys(os.Getenv("SIGNER_KEYS")); err != nil {
+		return Config{}, err
+	}
+	if cfg.KeypadEnabled && len(cfg.SignerKeys) == 0 {
+		return Config{}, fmt.Errorf("SIGNER_KEYS: at least one public key is required when KEYPAD_ENABLED is true")
 	}
 
 	return cfg, nil
 }
 
-// validateKeypadPIN rejects a missing or weak PIN when the keypad is enabled.
-// The error never includes the value, so a startup failure cannot leak it.
-func validateKeypadPIN(pin string) error {
-	if len(pin) < 6 {
-		return fmt.Errorf("KEYPAD_PIN: must be at least six digits when KEYPAD_ENABLED is true")
+// parseSignerKeys parses SIGNER_KEYS as a comma-separated list of
+// key_id=<base64url raw Ed25519 public key> entries.
+func parseSignerKeys(raw string) (map[string]ed25519.PublicKey, error) {
+	out := make(map[string]ed25519.PublicKey)
+	if strings.TrimSpace(raw) == "" {
+		return out, nil
 	}
-	for _, r := range pin {
-		if r < '0' || r > '9' {
-			return fmt.Errorf("KEYPAD_PIN: digits only")
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
 		}
+		id, val, ok := strings.Cut(entry, "=")
+		id = strings.TrimSpace(id)
+		val = strings.TrimSpace(val)
+		if !ok || !validSignerKeyID(id) {
+			return nil, fmt.Errorf("SIGNER_KEYS: invalid entry (want key_id=<base64url public key>)")
+		}
+		if _, dup := out[id]; dup {
+			return nil, fmt.Errorf("SIGNER_KEYS: duplicate key id %q", id)
+		}
+		b, err := base64.RawURLEncoding.DecodeString(val)
+		if err != nil || len(b) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("SIGNER_KEYS: key %q must be base64url of %d bytes", id, ed25519.PublicKeySize)
+		}
+		out[id] = ed25519.PublicKey(b)
 	}
-	return nil
+	return out, nil
+}
+
+func validSignerKeyID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func env(name, def string) string {

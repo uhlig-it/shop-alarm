@@ -14,7 +14,7 @@ What to do once the alarm has triggered, and where to look when something seems 
 The state stays `triggered` until someone **disarms** or **re-arms** it, and the 2-minute HA pushes keep coming until then. Three different actions:
 
 * **Silence (`ACK`)** — stops the notifications and the strobe (blink1; the room light has no actuator); the state stays `triggered` and the panel stays red. Use it while you review the footage. It also turns HA's `input_boolean.werkstatt_alarm_muted` on, which is what suppresses the HA repeats.
-* **Re-arm (`REARM`)** — the quiet way out of `triggered`: state → `armed_away` in one step, Frigate stays `armed`, and **no** actor sequence runs (no lights, power strip or radio). Use it for a false or supervision alarm (camera/bridge loss) when the shop should stay armed. Re-arm from the HA button labelled "Werkstatt re-arm (REARM)", or `mosquitto_pub -t werkstatt/alarm/cmnd -m REARM`.
+* **Re-arm (`REARM`)** — the quiet way out of `triggered`: state → `armed_away` in one step, Frigate stays `armed`, and **no** actor sequence runs (no lights, power strip or radio). Use it for a false or supervision alarm (camera/bridge loss) when the shop should stay armed. Re-arm from the HA script `script.werkstatt_alarm_rearm` (or the local command endpoint).
 * **Disarm** — resolves the episode: state → `disarmed`, everything stops, and Frigate switches to the `disarmed` profile (detect, motion and recording off — the privacy floor). The alarm is inactive until you arm it again.
 
 ### Silence everything while a loop is flapping
@@ -28,8 +28,8 @@ When the alarm keeps re-triggering (for example `camera_loss` while Frigate cann
 
 ### Silence without disarming (`ACK`)
 
-* **In the Home Assistant app: the button `button.werkstatt_shop_alarm_werkstatt_silence_ack`, labelled "Werkstatt silence (ACK)".** It is available only while the alarm is `triggered` (greyed out otherwise), so it cannot be pressed by accident. Put it on a dashboard, or into an iOS widget/shortcut, for one-tap access.
-* From a shell: `mosquitto_pub -h <broker> -u <user> -P <pass> -t werkstatt/alarm/cmnd -m ACK`.
+* **In the Home Assistant app: the script `script.werkstatt_alarm_ack` ("Werkstatt Alarm: silence (ACK)").** Add it to a dashboard, or into an iOS widget/shortcut, for one-tap access.
+* From a shell on opus, call the local endpoint with the vault token: `curl -fsS -X POST http://localhost:9101/command -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"action":"ACK"}'`. Plaintext `mosquitto_pub` on `werkstatt/alarm/cmnd` is rejected since ADR 0009.
 * Toggling `input_boolean.werkstatt_alarm_muted` by hand only silences the HA pushes — it does **not** stop the strobe. Use `ACK` for both.
 * `ACK` while the alarm is not triggered does nothing (the mute is guarded on the `triggered` state), so it cannot silence a future alarm.
 
@@ -37,8 +37,8 @@ When the alarm keeps re-triggering (for example `camera_loss` while Frigate cann
 
 `REARM` is `DISARM` without the leaving-the-shop actor sequence: `triggered` → `armed_away` directly, so the lights, power strip and radio are untouched and Frigate stays in the `armed` profile. This is the verb for a **false or supervision alarm** — e.g. the 2026-10-10 `camera_loss` at 06:36, where the camera stream crash-looped while nobody was in the shop.
 
-* **In the Home Assistant app: the button labelled "Werkstatt re-arm (REARM)"** (discovered by shop-alarm, sitting next to the ACK button; HA assigns its entity id). Like the ACK button it is available only while the alarm is `triggered`.
-* From a shell: `mosquitto_pub -h <broker> -u <user> -P <pass> -t werkstatt/alarm/cmnd -m REARM`.
+* **In the Home Assistant app: the script `script.werkstatt_alarm_rearm` ("Werkstatt Alarm: re-arm (REARM)").**
+* From a shell on opus: the same local endpoint with `{"action":"REARM"}` (or a signed proof from the keypad).
 * REARM is a no-op unless the state is exactly `triggered`, and it does **not** run the arming preconditions (door closed, PIRs quiet): it assumes the shop was armed before the alarm, so it just puts the state back. If the underlying supervision condition is still live (e.g. the camera is still down) the alarm re-trips after its grace period — re-arm once it has recovered.
 * The HA-mute helper is cleared on REARM too (same as on DISARM), so the next alarm notifies again.
 
@@ -46,11 +46,12 @@ When the alarm keeps re-triggering (for example `camera_loss` while Frigate cann
 
 If you just want everything to stop, **Disarm does that too** — the panel's Disarm button silences the notifications and the strobe *and* resolves the episode. The `ACK` button above is only for "quiet, but leave it triggered while I review".
 
-1. Home Assistant app → the `Werkstatt` alarm panel card → **Disarm** (`alarm_control_panel.werkstatt`).
+1. Home Assistant app → run `script.werkstatt_alarm_disarm` (the alarm panel card is state-only since ADR 0009; its arm/disarm buttons are gone).
 2. The outside NFC tag (the phone must be signed in to the HA app; the inside tag arms, it does not disarm). Setup and caveats: `docs/siri-and-nfc.md`.
 3. Siri on the iPhone/Watch: "Hey Siri, Disarm Workshop", or run the same shortcut from the Shortcuts app.
-4. Home Assistant → Developer Tools → Actions → `alarm_control_panel.disarm`, target `entity_id: alarm_control_panel.werkstatt`.
-5. From a shell with broker access: `mosquitto_pub -h <broker> -u <user> -P <pass> -t werkstatt/alarm/cmnd -m DISARM`. This topic is **never retained** — a retained command would replay on every consumer restart.
+4. Home Assistant → Developer Tools → Actions → `script.turn_on`, target `entity_id: script.werkstatt_alarm_disarm`.
+5. At the door: enter the PIN + Enter on the keypad (verified locally, signed for the alarm).
+6. From a shell on opus: `curl -fsS -X POST http://localhost:9101/command -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"action":"DISARM"}'`. Plaintext `mosquitto_pub` on `werkstatt/alarm/cmnd` is rejected and audited as `rejected_unsigned`.
 
 After disarming: review, fix whatever caused it, and re-arm when you leave (arm from the panel, Siri, or the inside NFC tag; or publish `ARM_AWAY`). Arming runs the 60 s exit delay and switches Frigate to the `armed` profile.
 

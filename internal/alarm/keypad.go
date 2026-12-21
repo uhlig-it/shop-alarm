@@ -1,25 +1,27 @@
 package alarm
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
-	"strconv"
 	"strings"
-	"time"
 )
 
-// Keypad result values, published on <root>/keypad/result and in the keypad
-// audit event (ADR 0003 and ADR 0006). They describe the attempt, not the alarm.
+// Command result values, published on <root>/alarm/result and in the keypad
+// audit event (ADR 0003, ADR 0006, ADR 0009). They describe the attempt, not
+// the alarm.
 const (
-	KeypadResultOK      = "ok"      // accepted: correct PIN disarmed, arm started, or channel forwarded
-	KeypadResultDenied  = "denied"  // wrong PIN while armed
-	KeypadResultLocked  = "locked"  // attempt while locked out, no comparison
-	KeypadResultIgnored = "ignored" // no comparison: disarmed, or a command while armed
+	KeypadResultOK      = "ok"      // accepted: disarm, arm started, or channel forwarded
+	KeypadResultDenied  = "denied"  // kept for compatibility; PIN denial is local to the keypad
+	KeypadResultLocked  = "locked"  // kept for compatibility; lockout is local to the keypad
+	KeypadResultIgnored = "ignored" // no state change: disarmed disarm, or a command while armed
 	KeypadResultInvalid = "invalid" // missing, unsupported or malformed action
 	KeypadResultBlocked = "blocked" // arm command accepted but an arm precondition failed
+
+	ResultExpired    = "expired"
+	ResultReplayed   = "replayed"
+	ResultUnknownKey = "unknown_key"
+	ResultRateLimit  = "rate_limited"
 )
 
-// Keypad actions. The transport is generic: the reader labels the action and
+// Keypad actions. The transport is generic: the signer labels the action and
 // shop-alarm decides it. ADR 0003 defines disarm; ADR 0006 adds the arm
 // command and the channel commands.
 const (
@@ -28,16 +30,6 @@ const (
 	keypadCommandPrefix = "cmd:"
 	keypadResolvedArm   = "arm"
 )
-
-// KeypadAttempt is one completed keypad input as published by the reader:
-// {"pin":"...","device":"...","action":"disarm"}, or
-// {"pin":"","device":"...","action":"cmd:0|cmd:<channel><sign>"}.
-// Action is mandatory.
-type KeypadAttempt struct {
-	PIN    string `json:"pin"`
-	Device string `json:"device,omitempty"`
-	Action string `json:"action"`
-}
 
 // keypadAttribute returns the reader availability exposed as the `keypad`
 // attribute. The zero value is reported as "unknown" until the retained
@@ -66,82 +58,6 @@ func (c *Core) KeypadAvailable(online bool) {
 	})
 }
 
-// Keypad handles one completed attempt. The policy lives here, not in the
-// reader: a plain PIN disarms while armed, `cmd:0` arms while disarmed, and a
-// `cmd:<channel><sign>` command is gated to disarmed and forwarded to
-// mqtt-router. Every attempt produces one keypad audit event and one result.
-func (c *Core) Keypad(attempt KeypadAttempt) {
-	c.commit(func(acts *[]func()) {
-		if !c.cfg.KeypadEnabled {
-			return
-		}
-		result, action := c.keypadPolicyLocked(acts, attempt)
-		state := string(c.data.State)
-		details := map[string]string{
-			"action": action,
-			"result": result,
-			"state":  state,
-		}
-		// The raw wire action matters when the resolved label differs (`cmd:0`
-		// resolves to `arm`). Channel commands keep their raw action.
-		if attempt.Action != action {
-			details["command"] = attempt.Action
-		}
-		// The failure counter belongs to the disarm PIN only; an arm or channel
-		// command must not look like a failed PIN in the audit.
-		if action == KeypadActionDisarm {
-			details["failures"] = strconv.Itoa(c.keypadFailures)
-		}
-		if attempt.Device != "" {
-			details["device"] = attempt.Device
-		}
-		*acts = append(*acts, func() { c.out.Event("keypad", details) })
-		*acts = append(*acts, func() { c.out.KeypadResult(result, state, action) })
-	})
-}
-
-// keypadPolicyLocked dispatches on the action and returns both the result and
-// the action label used in the audit and result message.
-func (c *Core) keypadPolicyLocked(acts *[]func(), attempt KeypadAttempt) (result, action string) {
-	switch {
-	case attempt.Action == KeypadActionDisarm:
-		return c.keypadDisarmLocked(acts, attempt), KeypadActionDisarm
-	case attempt.Action == KeypadActionArm:
-		return c.keypadArmLocked(acts), keypadResolvedArm
-	case strings.HasPrefix(attempt.Action, keypadCommandPrefix):
-		return c.keypadChannelLocked(acts, attempt), attempt.Action
-	default:
-		return KeypadResultInvalid, attempt.Action
-	}
-}
-
-// keypadDisarmLocked applies the ADR 0003 policy: while disarmed it does not
-// compare the PIN, so the keypad cannot become a PIN oracle while the shop is
-// open. While armed it compares, counts failures and locks out.
-func (c *Core) keypadDisarmLocked(acts *[]func(), attempt KeypadAttempt) string {
-	if c.data.State == StateDisarmed {
-		return KeypadResultIgnored
-	}
-	now := c.now()
-	if HasDeadline(c.keypadLockedUntil) && now.Before(c.keypadLockedUntil) {
-		return KeypadResultLocked
-	}
-	if keypadPINMatches(c.cfg.KeypadPIN, attempt.PIN) {
-		c.keypadFailures = 0
-		c.keypadLockedUntil = time.Time{}
-		c.disarm(acts, "keypad")
-		return KeypadResultOK
-	}
-	c.keypadFailures++
-	switch {
-	case c.keypadFailures >= c.cfg.KeypadLockoutHardAfter:
-		c.keypadLockedUntil = now.Add(c.cfg.KeypadLockoutHard)
-	case c.keypadFailures >= c.cfg.KeypadLockoutAfter:
-		c.keypadLockedUntil = now.Add(c.cfg.KeypadLockout)
-	}
-	return KeypadResultDenied
-}
-
 // keypadArmLocked runs the existing arm path without a PIN, but only while the
 // alarm is disarmed. The arm preconditions are the same as for ARM_AWAY; a
 // precondition failure is reported as `blocked`, not `denied`.
@@ -162,8 +78,8 @@ func (c *Core) keypadArmLocked(acts *[]func()) string {
 // keypadChannelLocked validates a channel command, gates it to disarmed and
 // forwards the raw <channel><sign> payload to mqtt-router. The alarm does not
 // know which channel is radio or power; that mapping is the router's.
-func (c *Core) keypadChannelLocked(acts *[]func(), attempt KeypadAttempt) string {
-	raw := strings.TrimPrefix(attempt.Action, keypadCommandPrefix)
+func (c *Core) keypadChannelLocked(acts *[]func(), action string) string {
+	raw := strings.TrimPrefix(action, keypadCommandPrefix)
 	channel, sign, ok := splitKeypadChannel(raw)
 	if !ok || !c.keypadChannelAllowed(channel) {
 		return KeypadResultInvalid
@@ -202,13 +118,4 @@ func (c *Core) keypadChannelAllowed(channel string) bool {
 		}
 	}
 	return false
-}
-
-// keypadPINMatches compares SHA-256 digests in constant time, so the
-// comparison neither short-circuits on the first differing digit nor leaks the
-// PIN length through an early length check.
-func keypadPINMatches(want, got string) bool {
-	w := sha256.Sum256([]byte(want))
-	g := sha256.Sum256([]byte(got))
-	return subtle.ConstantTimeCompare(w[:], g[:]) == 1
 }

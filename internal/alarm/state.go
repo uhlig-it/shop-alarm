@@ -4,6 +4,7 @@
 package alarm
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"sort"
 	"strings"
@@ -106,8 +107,10 @@ type Sink interface {
 	// VerifyProfile re-publishes the desired Frigate profile and verifies
 	// the authoritative detect/recordings switch states against it.
 	VerifyProfile()
-	// KeypadResult publishes one attempt outcome on the keypad result topic.
-	KeypadResult(result, state, action string)
+	// Challenge publishes one challenge response to a signer.
+	Challenge(c ChallengeMessage)
+	// CommandResult publishes one signed command outcome on the result topic.
+	CommandResult(r CommandResult)
 }
 
 // Core is the alarm state machine. All methods are safe for concurrent use;
@@ -147,12 +150,18 @@ type Core struct {
 	faults map[string]Fault
 	acked  bool
 
-	// Keypad PIN entry (ADR 0003, ADR 0006): reader availability plus the
-	// memory-only failure counter and lockout deadline. None of it is persisted,
-	// so a restart or a PIN rotation clears any active lockout.
-	keypadAvailable   string // "", "online", "offline"
-	keypadFailures    int
-	keypadLockedUntil time.Time
+	// Keypad reader availability (ADR 0003, ADR 0006). The PIN verifier and
+	// lockout live on the keypad host; the alarm only exposes availability.
+	keypadAvailable string // "", "online", "offline"
+
+	// Signed commands (ADR 0009): enrolled public keys, single-use challenge
+	// registry, consumed-nonce memory and the rate-limit windows. All of it is
+	// memory-only; challenges are short-lived by design.
+	signers          map[string]ed25519.PublicKey
+	challenges       map[string]challengeEntry
+	consumed         map[string]time.Time
+	challengeRate    map[string]*rateWindow
+	proofFailureRate map[string]*rateWindow
 }
 
 // NewCore returns the state machine. now is injectable for tests.
@@ -161,15 +170,20 @@ func NewCore(cfg config.Config, out Sink, now func() time.Time) *Core {
 		now = time.Now
 	}
 	return &Core{
-		now:          now,
-		cfg:          cfg,
-		out:          out,
-		data:         Data{State: StateDisarmed},
-		pirState:     make(map[string]bool),
-		pirTrip:      make(map[string]time.Time),
-		sensorOnline: make(map[string]bool),
-		audioOn:      make(map[string]bool),
-		faults:       make(map[string]Fault),
+		now:              now,
+		cfg:              cfg,
+		out:              out,
+		data:             Data{State: StateDisarmed},
+		pirState:         make(map[string]bool),
+		pirTrip:          make(map[string]time.Time),
+		sensorOnline:     make(map[string]bool),
+		audioOn:          make(map[string]bool),
+		faults:           make(map[string]Fault),
+		signers:          cfg.SignerKeys,
+		challenges:       make(map[string]challengeEntry),
+		consumed:         make(map[string]time.Time),
+		challengeRate:    make(map[string]*rateWindow),
+		proofFailureRate: make(map[string]*rateWindow),
 	}
 }
 
@@ -343,25 +357,62 @@ func (c *Core) setStateLocked(acts *[]func(), s State) {
 	*acts = append(*acts, c.attributesAct())
 }
 
-// Command handles <root>/alarm/cmnd payloads: ARM_AWAY, DISARM, ACK.
-func (c *Core) Command(cmd string) {
+// Command handles a trusted command from a local caller (ADR 0009 local path)
+// or a test: ARM_AWAY, DISARM, ACK, REARM.
+func (c *Core) Command(cmd string) { c.CommandFrom(cmd, "command") }
+
+// CommandFrom is Command with an explicit audit source (for example "ha" for
+// the local Home Assistant path). MQTT <root>/alarm/cmnd is not a trusted
+// caller: see UnsignedCommand.
+func (c *Core) CommandFrom(cmd, source string) {
 	c.commit(func(acts *[]func()) {
+		result := "unknown"
 		switch cmd {
 		case CmdArmAway:
-			*acts = append(*acts, func() { c.out.Event("command", map[string]string{"command": cmd}) })
-			c.arm(acts, "command")
+			result = armOutcomeResult(c.arm(acts, source))
 		case CmdDisarm:
-			*acts = append(*acts, func() { c.out.Event("command", map[string]string{"command": cmd}) })
-			c.disarm(acts, "command")
+			c.disarm(acts, source)
+			result = KeypadResultOK
 		case CmdAck:
-			*acts = append(*acts, func() { c.out.Event("command", map[string]string{"command": cmd}) })
-			c.ack(acts)
+			if c.data.State == StateTriggered {
+				c.ack(acts)
+				result = KeypadResultOK
+			} else {
+				result = KeypadResultIgnored
+			}
 		case CmdRearm:
-			*acts = append(*acts, func() { c.out.Event("command", map[string]string{"command": cmd}) })
-			c.rearm(acts)
-		default:
-			*acts = append(*acts, func() { c.out.Event("command", map[string]string{"command": cmd, "result": "unknown"}) })
+			if c.data.State == StateTriggered {
+				c.rearm(acts)
+				result = KeypadResultOK
+			} else {
+				result = KeypadResultIgnored
+			}
 		}
+		details := map[string]string{
+			"command": cmd,
+			"action":  cmd,
+			"result":  result,
+			"state":   string(c.data.State),
+		}
+		if source != "" {
+			details["source"] = source
+		}
+		*acts = append(*acts, func() { c.out.Event("command", details) })
+	})
+}
+
+// UnsignedCommand records a rejected plaintext command on the legacy
+// <root>/alarm/cmnd topic. ADR 0009 closes that bypass: arm, disarm, ACK and
+// REARM must arrive as a signed proof or over the trusted local path.
+func (c *Core) UnsignedCommand(cmd string) {
+	c.commit(func(acts *[]func()) {
+		*acts = append(*acts, func() {
+			c.out.Event("command", map[string]string{
+				"command": cmd,
+				"result":  "rejected_unsigned",
+				"source":  "mqtt",
+			})
+		})
 	})
 }
 
@@ -436,11 +487,6 @@ func (c *Core) arm(acts *[]func(), source string) armOutcome {
 
 func (c *Core) disarm(acts *[]func(), source string) {
 	c.acked = false
-	// A disarm from any front end proves the alarm is off; a stale keypad
-	// lockout must not block the next emergency keypad disarm after a no-PIN
-	// arm (ADR 0006).
-	c.keypadFailures = 0
-	c.keypadLockedUntil = time.Time{}
 	c.lastReviewID = ""
 	c.triggerSource = ""
 	c.clearFaultLocked(acts, "preconditions")

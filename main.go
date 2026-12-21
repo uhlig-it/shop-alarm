@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -17,7 +20,7 @@ import (
 	"github.com/uhlig-it/shop-alarm/internal/metrics"
 )
 
-var versionNumber = "0.4.3"
+var versionNumber = "0.5.0"
 
 var (
 	showVersion = flag.Bool("version", false, "Show the Application Version")
@@ -101,13 +104,13 @@ func main() {
 		}, cfg.StatsInterval)
 	}
 
-	go serveHealth(cfg.HealthAddr, recorder)
+	go serveHealth(cfg.HealthAddr, recorder, core, cfg.CommandHTTPToken)
 
 	slog.Info("shop-alarm started", "version", versionNumber, "topic_root", cfg.TopicRoot)
 	select {}
 }
 
-func serveHealth(addr string, m *metrics.Recorder) {
+func serveHealth(addr string, m *metrics.Recorder, core *alarm.Core, commandToken string) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -117,13 +120,56 @@ func serveHealth(addr string, m *metrics.Recorder) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_, _ = w.Write([]byte(m.Render()))
 	})
+	mux.HandleFunc("/command", commandHandler(core, commandToken))
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	slog.Info("health endpoint listening", "addr", addr)
+	slog.Info("health endpoint listening", "addr", addr, "command_endpoint", commandToken != "")
 	if err := srv.ListenAndServe(); err != nil {
 		slog.Error("health server failed", "error", err)
+	}
+}
+
+// commandHandler is the trusted local path for Home Assistant (ADR 0009). It
+// accepts only the four alarm commands behind a bearer token, so a leaked
+// MQTT credential cannot reach it. With no token configured the endpoint does
+// not exist.
+func commandHandler(core *alarm.Core, token string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if token == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		want := "Bearer " + token
+		// Compare digests in constant time so the token length is not leaked.
+		ah := sha256.Sum256([]byte(auth))
+		wh := sha256.Sum256([]byte(want))
+		if subtle.ConstantTimeCompare(ah[:], wh[:]) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var body struct {
+			Action string `json:"action"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil {
+			http.Error(w, "invalid request body", http.StatusBadRequest)
+			return
+		}
+		switch body.Action {
+		case alarm.CmdArmAway, alarm.CmdDisarm, alarm.CmdAck, alarm.CmdRearm:
+		default:
+			http.Error(w, "unsupported action", http.StatusBadRequest)
+			return
+		}
+		core.CommandFrom(body.Action, "ha")
+		w.WriteHeader(http.StatusNoContent)
 	}
 }

@@ -1,6 +1,6 @@
 # Siri and NFC for the workshop alarm
 
-This sets up two front ends for `alarm_control_panel.werkstatt`: Siri on the iPhone and Apple Watch, and the two door NFC tags (outside = disarm, inside = arm away). Both end in the same HA service call, so they behave exactly like the panel card: the arming preconditions, the 60 s exit delay / 30 s entry delay, the Frigate profile switch and the shop-alarm audit events are unchanged.
+This sets up two front ends for the workshop alarm: Siri on the iPhone and Apple Watch, and the two door NFC tags (outside = disarm, inside = arm away). Both call the HA scripts `script.werkstatt_alarm_arm` and `script.werkstatt_alarm_disarm`, which reach shop-alarm over the trusted local command endpoint (ADR 0009). The arming preconditions, the 60 s exit delay / 30 s entry delay, the Frigate profile switch and the shop-alarm audit events are unchanged.
 
 ```mermaid
 flowchart TD
@@ -8,16 +8,16 @@ flowchart TD
     N["NFC tag"] --> APP["HA Companion app"]
     APP --> EV["tag_scanned event"]
     EV --> AU["HA automation: ha/shop_alarm.yaml.j2"]
-    SC --> SVC["alarm_control_panel.werkstatt"]
+    SC --> SVC["script.werkstatt_alarm_arm / _disarm"]
     AU --> SVC
-    SVC --> MQTT["werkstatt/alarm/cmnd"]
-    MQTT --> SHOP["shop-alarm"]
+    SVC --> RC["rest_command: POST localhost:9101/command"]
+    RC --> SHOP["shop-alarm"]
 ```
 
 | Action | iPhone / Watch | NFC | HA app |
 |---|---|---|---|
-| Arm away | "Hey Siri, Arm Workshop" | inside tag | panel card → Arm away |
-| Disarm | "Hey Siri, Disarm Workshop" | outside tag | panel card → Disarm |
+| Arm away | "Hey Siri, Arm Workshop" | inside tag | button/script `script.werkstatt_alarm_arm` |
+| Disarm | "Hey Siri, Disarm Workshop" | outside tag | button/script `script.werkstatt_alarm_disarm` |
 
 The Watch cannot read NFC tags (watchOS gives NFC to Apple Pay only); the tags are iPhone-only, and the Watch gets Siri.
 
@@ -38,13 +38,13 @@ The HA app exposes Apple App Intents, so this is a Shortcut with one action per 
 1. Open **Shortcuts** → **+**.
 2. **Add Action** → search for **Home Assistant** → choose **Perform action**.
 3. **Server**: select the server for `ha.tailnet-204f.ts.net`.
-4. **Action**: search for and select `alarm_control_panel.alarm_arm_away`.
-5. **Action data**: enter `{"entity_id": "alarm_control_panel.werkstatt"}` (valid JSON, with the quotes).
+3. **Action**: search for and select `script.turn_on`.
+4. **Action data**: enter `{"entity_id": "script.werkstatt_alarm_arm"}` (valid JSON, with the quotes).
 6. Name the shortcut **Arm Workshop** and save.
 
 ### Create the disarm shortcut
 
-Repeat the same steps with `alarm_control_panel.alarm_disarm` and the name **Disarm Workshop**.
+Repeat the same steps with `{"entity_id": "script.werkstatt_alarm_disarm"}` and the name **Disarm Workshop**.
 
 The names matter: in current Shortcuts, Siri runs a shortcut by its name, so the shortcut name *is* the voice command. There is no separate "Add to Siri" phrase to record. Name them in whatever language Siri is set to, and avoid a name Siri already uses for a HomeKit accessory.
 
@@ -69,7 +69,7 @@ If Siri says it cannot find an app for that, the phrase did not match a shortcut
 
 ### Siri security
 
-The shortcuts run with the HA app's full access, so anyone who can use Siri on the unlocked phone or the worn Watch can disarm the shop.
+The shortcuts run with the HA app's full access, so anyone who can use Siri on the unlocked phone or the worn Watch can disarm the shop. Under ADR 0009 this path is authenticated by the HA login and the local bearer token, not by the keypad PIN; that trust boundary is recorded as accepted in the ADR.
 
 * On the iPhone, keep **Settings → Siri & Search → Allow Siri When Locked** off. Siri then asks for the passcode before running the shortcut from the lock screen. The Watch is already unlocked while it is on your wrist (keep wrist detection on).
 * If the phone is lost, delete its mobile-app entry in HA (Settings → Devices & Services → Mobile App → the device). The shortcuts and the NFC tags then stop working from that phone.
@@ -99,12 +99,12 @@ Writing replaces whatever is on the tag. If the tag does not appear in the write
 
 ### 3. Install the automations
 
-The automations are in `ha/shop_alarm.yaml.j2` (one HA package: the two helpers plus the notification and tag automations). The shop-alarm deploy in `uhlig-it/infrastructure` renders it to `/opt/homeassistant/packages/shop_alarm.yaml` and removes the hand-managed copies from `automations.yaml`. For a manual install, replace the `[[ ... ]]` placeholders with your values and either:
+The automations are in `ha/shop_alarm.yaml.j2` (one HA package: the helpers, the `rest_command` and scripts, plus the notification and tag automations). The shop-alarm deploy in `uhlig-it/infrastructure` renders it to `/opt/homeassistant/packages/shop_alarm.yaml` and removes the hand-managed copies from `automations.yaml`. The package needs `shop_alarm_ha_command_url` and `shop_alarm_ha_command_token` (the vault `vault_shop_alarm_command_token`, same value as shop-alarm's `COMMAND_HTTP_TOKEN`). For a manual install, replace the `[[ ... ]]` placeholders with your values and either:
 
 * append that file to `/opt/homeassistant/automations.yaml` on opus and reload **Developer Tools → YAML → Reload automations**, or
 * paste each automation separately into **Settings → Automations → Create automation → Edit in YAML**.
 
-Both use the current entity id `alarm_control_panel.werkstatt` and the two IDs above. The disarm automation is skipped when the panel is already `disarmed` (otherwise DISARM would re-run the lights/power/radio sequence); the arm automation is skipped unless the panel is `disarmed` (the [state machine](../README.md#state-machine) refuses ARM_AWAY from any other state).
+Both use the current entity id `alarm_control_panel.werkstatt` and the two IDs above. The disarm automation calls `script.werkstatt_alarm_disarm` and is skipped when the panel is already `disarmed` (otherwise DISARM would re-run the lights/power/radio sequence); the arm automation calls `script.werkstatt_alarm_arm` and is skipped unless the panel is `disarmed` (the [state machine](../README.md#state-machine) refuses ARM_AWAY from any other state).
 
 ### 4. Scan on the iPhone
 
@@ -122,10 +122,11 @@ Arming is also refused if Frigate is offline, the door state is unknown, or a PI
 
 ## Security notes
 
-* The outside tag is a trigger, not a cryptographic key. The disarm authority is the HA app's login. Any phone signed in to your HA can fire the tag automation, not just yours. To restrict the outside tag to the iPhone, uncomment `device_id:` in `ha/shop_alarm.yaml.j2` and paste the `device_id` from the `tag_scanned` event (Developer Tools → Events → listen to `tag_scanned`, then scan the tag).
+* The outside tag is a trigger, not a cryptographic key. The disarm authority is the HA app's login (and the local command token); the tag itself carries no secret. Any phone signed in to your HA can fire the tag automation, not just yours. To restrict the outside tag to the iPhone, uncomment `device_id:` in `ha/shop_alarm.yaml.j2` and paste the `device_id` from the `tag_scanned` event (Developer Tools → Events → listen to `tag_scanned`, then scan the tag).
 * The inside tag can only arm and the outside tag can only disarm; keep the automations separate.
 * The automations run with HA system privileges. Do not add unrelated tag IDs to them.
-* The alarm's own audit stream (`werkstatt/alarm/events`) records the resulting `DISARM`/`ARM_AWAY` command, the same as a panel press. The tag scan itself is an HA `tag_scanned` event, not part of shop-alarm's audit.
+* The alarm's own audit stream (`werkstatt/alarm/events`) records the resulting `DISARM`/`ARM_AWAY` command, the same as a script press. The tag scan itself is an HA `tag_scanned` event, not part of shop-alarm's audit.
+* This HA path is not PIN-gated (ADR 0009); the keypad PIN protects only the keypad path.
 
 ## Troubleshooting
 
@@ -135,7 +136,7 @@ Arming is also refused if Frigate is offline, the door state is unknown, or a PI
 | Shortcut fails with a connection error | Tailscale is off, or the HA app's server URL is wrong. Open the HA app and check Settings → Companion App → Server. |
 | The Watch cannot run the shortcut | Confirm it is listed in the Shortcuts app on the Watch. If the Watch delegates to the iPhone, keep the phone nearby/online; if the App Intent is unavailable on watchOS, use the HomeKit Bridge route (see below). |
 | Holding the phone to the tag does nothing | iPhone older than XS/XR/11, the tag is not an HA tag, or the app is not signed in. Try scanning from Settings → Companion App → NFC Cards. |
-| The tag scans but the panel does not change | The tag ID in `ha/shop_alarm.yaml.j2` does not match Settings → Tags, or the automation condition (panel state) blocked it. Open the automation trace. |
+| The tag scans but the panel does not change | The tag ID in `ha/shop_alarm.yaml.j2` does not match Settings → Tags, the automation condition (panel state) blocked it, or the local command token is wrong. Open the automation trace and check the HA log for `rest_command`. |
 | Arming does nothing | The state machine refused it: Frigate offline, door unknown, or PIR motion. Check the "Arming refused" push. |
 
 ## Why not HomeKit?
