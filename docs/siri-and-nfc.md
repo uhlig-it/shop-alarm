@@ -27,7 +27,7 @@ The Watch cannot read NFC tags (watchOS gives NFC to Apple Pay only); the tags a
 * Background NFC reading needs an iPhone XS, XR, 11 or later. Older phones can still scan from inside the app, but not by holding the phone to the tag.
 * The Siri route uses the HA app's **Perform action** App Intent, which needs iOS 17 or later. The iPhone 15 Pro is fine.
 * The two tags already exist in HA; the IDs are in section 1 below, and section 2 verifies that the physical tags scan. If you ever replace a tag, it must be a writable NDEF tag (NTAG213/215/216 stickers and cards are fine).
-* Test the panel card in the app first. If Arm away / Disarm does not work there, fix that before adding Siri or tags.
+* Test the scripts `script.werkstatt_alarm_arm` and `script.werkstatt_alarm_disarm` in the app first. If they do not work there, fix that before adding Siri or tags. The alarm panel entity itself is display-only since ADR 0009.
 
 ## Part 1 — Siri on the iPhone and Watch
 

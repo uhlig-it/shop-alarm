@@ -240,8 +240,14 @@ func TestStartPublishesAvailabilityDiscoveryAndState(t *testing.T) {
 	if d["state_topic"] != "werkstatt/alarm/state" {
 		t.Fatalf("discovery state topic wrong: %v", d)
 	}
-	if _, has := d["command_topic"]; has {
-		t.Fatalf("panel discovery must not advertise an unsigned command topic: %v", d)
+	if d["command_topic"] != "werkstatt/alarm/cmnd" {
+		t.Fatalf("discovery command topic must be the legacy rejected topic: %v", d)
+	}
+	if d["payload_arm_away"] != CmdArmAway || d["payload_disarm"] != CmdDisarm {
+		t.Fatalf("discovery payloads wrong: %v", d)
+	}
+	if features, ok := d["supported_features"].([]any); !ok || len(features) != 0 {
+		t.Fatalf("panel discovery must not advertise arm modes: %v", d)
 	}
 	if d["json_attributes_topic"] != "werkstatt/alarm/attributes" {
 		t.Fatalf("discovery attributes topic missing: %v", d)

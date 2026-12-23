@@ -2,6 +2,17 @@
 
 What to do once the alarm has triggered, and where to look when something seems off. The normative design is `DESIGN.md` (beside this checkout) and the dated history is `docs/verification-log.md`; this file is the operator's view.
 
+## Quick reference (Werkstatt dashboard)
+
+| Situation | Action |
+|---|---|
+| Alarm is `triggered` — review first | Open [Frigate Werkstatt](https://eye.tailnet-204f.ts.net/#werkstatt), then run **Alarm bestätigen (ACK)** (`script.werkstatt_alarm_ack`): stops push repeats and the strobe, state stays `triggered`. |
+| False or supervision alarm, shop should stay armed | Run **Alarm re-arm (REARM)** (`script.werkstatt_alarm_rearm`): state → `armed_away`, Frigate stays `armed`, no lights/power/radio sequence. |
+| End the alarm / leaving the shop | Run **Alarm entschärfen** (`script.werkstatt_alarm_disarm`): state → `disarmed`, Frigate switches to `disarmed` (detect, motion and recording off). |
+| Arm the shop again | Close the door and keep the PIRs quiet, then run **Alarm scharf schalten** (`script.werkstatt_alarm_arm`): 60 s exit delay, then `armed_away` and Frigate switches to `armed`. |
+| Message flood or flapping alarm | Run **Alarm stumm** (`script.werkstatt_alarm_silence`): persistently silences every push and sends `ACK`; undo with `script.werkstatt_alarm_unsilence`. |
+| Home Assistant unreachable | Use the keypad at the door: PIN + Enter disarms (verified locally and signed). |
+
 ## Review the event
 
 * Frigate UI — Videos → Review (and the Events/History view): `https://eye.tailnet-204f.ts.net`. Reachable from the phone over the tailnet; this is the link the HA push carries.
@@ -44,16 +55,16 @@ When the alarm keeps re-triggering (for example `camera_loss` while Frigate cann
 
 ### Disarm
 
-If you just want everything to stop, **Disarm does that too** — the panel's Disarm button silences the notifications and the strobe *and* resolves the episode. The `ACK` button above is only for "quiet, but leave it triggered while I review".
+If you just want everything to stop, **Disarm does that too** — it silences the notifications and the strobe *and* resolves the episode. The `ACK` script above is only for "quiet, but leave it triggered while I review".
 
-1. Home Assistant app → run `script.werkstatt_alarm_disarm` (the alarm panel card is state-only since ADR 0009; its arm/disarm buttons are gone).
+1. Home Assistant app → run `script.werkstatt_alarm_disarm` (the alarm panel entity is display-only since ADR 0009; its arm modes are disabled and its MQTT command topic is the rejected legacy topic).
 2. The outside NFC tag (the phone must be signed in to the HA app; the inside tag arms, it does not disarm). Setup and caveats: `docs/siri-and-nfc.md`.
 3. Siri on the iPhone/Watch: "Hey Siri, Disarm Workshop", or run the same shortcut from the Shortcuts app.
 4. Home Assistant → Developer Tools → Actions → `script.turn_on`, target `entity_id: script.werkstatt_alarm_disarm`.
 5. At the door: enter the PIN + Enter on the keypad (verified locally, signed for the alarm).
 6. From a shell on opus: `curl -fsS -X POST http://localhost:9101/command -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"action":"DISARM"}'`. Plaintext `mosquitto_pub` on `werkstatt/alarm/cmnd` is rejected and audited as `rejected_unsigned`.
 
-After disarming: review, fix whatever caused it, and re-arm when you leave (arm from the panel, Siri, or the inside NFC tag; or publish `ARM_AWAY`). Arming runs the 60 s exit delay and switches Frigate to the `armed` profile.
+After disarming: review, fix whatever caused it, and re-arm when you leave (arm from `script.werkstatt_alarm_arm`, Siri, or the inside NFC tag). Arming runs the 60 s exit delay and switches Frigate to the `armed` profile.
 
 ## The door/exit gotcha (cause of the 2026-09-24 false alarm)
 

@@ -814,12 +814,17 @@ func (e *Engine) handleReview(payload string) {
 
 // ---- HA discovery ------------------------------------------------------
 
-// publishDiscovery registers the alarm control panel via MQTT discovery. Since
-// ADR 0009 the panel is state-only: commands need a signed proof or the local
-// trusted path, so the panel has no command_topic and Home Assistant drives
-// arm/disarm/ACK/REARM through its rest_command scripts. The two earlier
-// discovery buttons (ACK, REARM) published unsigned commands; their retained
-// discovery configs are cleared so stale buttons disappear.
+// publishDiscovery registers the alarm control panel via MQTT discovery.
+// Since ADR 0009 the panel is display-only: commands need a signed proof or
+// the local trusted path, so the panel advertises no arm modes
+// (supported_features is empty) and Home Assistant drives arm/disarm/ACK/REARM
+// through its rest_command scripts. Home Assistant's MQTT alarm_control_panel
+// schema still requires command_topic; point it at the legacy plaintext
+// command topic, which shop-alarm rejects and audits as rejected_unsigned
+// without changing state, so a stray UI or service call cannot bypass the
+// signed path. The two earlier discovery buttons (ACK, REARM) published
+// unsigned commands; their retained discovery configs are cleared so stale
+// buttons disappear.
 func (e *Engine) publishDiscovery() {
 	device := map[string]any{
 		"identifiers":  []string{"werkstatt_alarm"},
@@ -831,6 +836,10 @@ func (e *Engine) publishDiscovery() {
 		"name":                  "Werkstatt",
 		"unique_id":             "werkstatt_alarm",
 		"state_topic":           e.t.state,
+		"command_topic":         e.t.cmd,
+		"payload_arm_away":      CmdArmAway,
+		"payload_disarm":        CmdDisarm,
+		"supported_features":    []string{},
 		"availability_topic":    e.t.available,
 		"payload_available":     "online",
 		"payload_not_available": "offline",

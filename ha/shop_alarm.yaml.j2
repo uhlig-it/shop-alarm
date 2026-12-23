@@ -31,7 +31,9 @@
 #
 # Entities (after the panel rename on 2026-09-22):
 #   alarm_control_panel.werkstatt   the MQTT alarm panel (state/attributes only;
-#     ADR 0009 removed its unsigned command_topic)
+#     ADR 0009 removed its working command path, so discovery advertises no
+#     arm modes and points the required command_topic at the legacy rejected
+#     werkstatt/alarm/cmnd topic)
 #   script.werkstatt_alarm_arm / _disarm / _ack / _rearm
 #     the signed-command front ends: each calls the shop-alarm local command
 #     endpoint (POST http://localhost:9101/command with a bearer token) over
