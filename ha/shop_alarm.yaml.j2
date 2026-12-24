@@ -455,3 +455,55 @@ automation:
         state: disarmed
     action:
       - action: script.werkstatt_alarm_arm
+
+  # Legacy iPhone/Watch shortcuts and app actions created before ADR 0009
+  # still call alarm_control_panel.alarm_disarm (or alarm_arm_away) directly.
+  # The MQTT panel is display-only, so those calls only publish unsigned
+  # plaintext on werkstatt/alarm/cmnd, which shop-alarm rejects and audits as
+  # rejected_unsigned. Route the service call to the same trusted local script
+  # path the dashboard and NFC tags use. The call is authenticated by the HA
+  # user; the unsigned MQTT publish still changes nothing.
+  - id: werkstatt_alarm_panel_service_bridge
+    alias: "Werkstatt Alarm: legacy panel service calls use scripts"
+    mode: single
+    max_exceeded: silent
+    trigger:
+      - platform: event
+        event_type: call_service
+        event_data:
+          domain: alarm_control_panel
+    condition:
+      - condition: template
+        value_template: >-
+          {% set data = trigger.event.data %}
+          {% set sd = data.service_data | default({}) %}
+          {% set ids = sd.entity_id | default([]) if sd is mapping else [] %}
+          {% if ids is string %}{% set ids = [ids] %}{% endif %}
+          {{ data.service in ['alarm_disarm', 'alarm_arm_away']
+             and 'alarm_control_panel.werkstatt' in ids }}
+    action:
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ trigger.event.data.service == 'alarm_disarm' }}"
+              # DISARM while already disarmed would re-run the actor sequence.
+              - condition: not
+                conditions:
+                  - condition: state
+                    entity_id: alarm_control_panel.werkstatt
+                    state: disarmed
+            sequence:
+              - action: script.turn_on
+                target:
+                  entity_id: script.werkstatt_alarm_disarm
+          - conditions:
+              - condition: template
+                value_template: "{{ trigger.event.data.service == 'alarm_arm_away' }}"
+              # ARM_AWAY is refused unless the panel is disarmed.
+              - condition: state
+                entity_id: alarm_control_panel.werkstatt
+                state: disarmed
+            sequence:
+              - action: script.turn_on
+                target:
+                  entity_id: script.werkstatt_alarm_arm
