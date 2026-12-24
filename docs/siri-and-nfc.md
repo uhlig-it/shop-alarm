@@ -48,6 +48,8 @@ Repeat the same steps with `{"entity_id": "script.werkstatt_alarm_disarm"}` and 
 
 The names matter: in current Shortcuts, Siri runs a shortcut by its name, so the shortcut name *is* the voice command. There is no separate "Add to Siri" phrase to record. Name them in whatever language Siri is set to, and avoid a name Siri already uses for a HomeKit accessory.
 
+Older shortcuts and iOS actions that call `alarm_control_panel.alarm_disarm` or `alarm_control_panel.alarm_arm_away` directly keep working: the HA package automation `werkstatt_alarm_panel_service_bridge` routes those service calls to `script.werkstatt_alarm_disarm` / `script.werkstatt_alarm_arm` over the trusted local endpoint. The MQTT panel's own unsigned command is still rejected, so the bridge does not weaken ADR 0009. New shortcuts should use the `script.turn_on` action above.
+
 ### Alternative phrases and other languages
 
 To keep the English names and add a German command, duplicate the shortcut (long-press it → **Duplicate**) and rename the copy to the exact phrase you want to say. Siri runs a shortcut by its name, so the name is the command; both copies call the same HA action.
@@ -135,6 +137,7 @@ Arming is also refused if Frigate is offline, the door state is unknown, or a PI
 | Siri cannot find the shortcut | Run it from the Shortcuts app; confirm the name and that the server is selected. |
 | Shortcut fails with a connection error | Tailscale is off, or the HA app's server URL is wrong. Open the HA app and check Settings → Companion App → Server. |
 | The Watch cannot run the shortcut | Confirm it is listed in the Shortcuts app on the Watch. If the Watch delegates to the iPhone, keep the phone nearby/online; if the App Intent is unavailable on watchOS, use the HomeKit Bridge route (see below). |
+| The Watch action runs but the panel does not change | Check the HA logbook for the service call. Old shortcuts call `alarm_control_panel.alarm_disarm` / `alarm_arm_away`, which `werkstatt_alarm_panel_service_bridge` routes to the scripts; if the call is `alarm_control_panel.alarm_arm_home` or `alarm_arm_night`, recreate the shortcut with `script.turn_on`. A plaintext MQTT command is rejected as `rejected_unsigned` by design. |
 | Holding the phone to the tag does nothing | iPhone older than XS/XR/11, the tag is not an HA tag, or the app is not signed in. Try scanning from Settings → Companion App → NFC Cards. |
 | The tag scans but the panel does not change | The tag ID in `ha/shop_alarm.yaml.j2` does not match Settings → Tags, the automation condition (panel state) blocked it, or the local command token is wrong. Open the automation trace and check the HA log for `rest_command`. |
 | Arming does nothing | The state machine refused it: Frigate offline, door unknown, or PIR motion. Check the "Arming refused" push. |
