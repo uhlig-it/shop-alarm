@@ -23,6 +23,7 @@ STATE_FILE=/var/lib/shop-alarm/state.json HEALTH_ADDR=:9101 \
 | `STATE_FILE` | `/var/lib/shop-alarm/state.json` | persisted state and deadlines |
 | `HEALTH_ADDR` | `:8080` | serves `/healthz` and `/metrics` (set `:9101` for the scrape target) |
 | `EXIT_DELAY` | `60s` | arming → door-closed-or-arm deadline |
+| `DOOR_CLOSE_CONFIRM` | `5s` | door must stay closed this long during arming before it arms (a reopen cancels it) |
 | `DOOR_ESCALATION_DELAY` | `60s` | extra delay with the door still open → triggered |
 | `ENTRY_DELAY` | `30s` | pending → triggered |
 | `SUPERVISION_CAMERA_DELAY` | `30s` | camera loss while armed → triggered |
@@ -81,7 +82,7 @@ stateDiagram-v2
     [*] --> disarmed
     disarmed --> disarmed: ARM_AWAY refused (preconditions)
     disarmed --> arming: ARM_AWAY (preconditions ok)
-    arming --> armed_away: door closes
+    arming --> armed_away: door stays closed (confirm window)
     arming --> armed_away: exit delay expires, door closed
     arming --> arming: exit delay expires, door open or unknown (escalation)
     arming --> triggered: escalation expires (door_open)
@@ -104,14 +105,14 @@ Every `DISARM` edge is the same path and runs the disarm actor sequence. Door an
 ## Operating the alarm
 
 * The state stays `triggered` until it is **disarmed**; `ACK` only silences the notifications and the strobe and leaves the state `triggered`; `REARM` returns it straight to `armed_away` without the disarm actor sequence (no lights/power/radio), for clearing a false or supervision alarm while the shop stays armed. Disarm from the HA scripts/buttons (`script.werkstatt_alarm_disarm`), the outside NFC tag, Siri on the iPhone/Watch, or the keypad; the inside NFC tag arms. `mosquitto_pub` on `<root>/alarm/cmnd` is rejected since ADR 0009. Setup: `docs/siri-and-nfc.md`.
-* Arming assumes "the door closed ⇒ you have left". Arming with the door already open, then closing it and re-opening it to step out, arms first and trips the 30 s entry delay on the way out. Arm after the door is closed, or arm and leave in one motion.
+* Arming assumes "the door closed ⇒ you have left". Closing the door during `arming` starts a 5 s confirmation (`DOOR_CLOSE_CONFIRM`); a reopen within that window cancels it and keeps the alarm `arming` (fix for the 2026-12-23 19:45 sequence). Arm after the door is closed, or arm and leave in one motion; do not stay inside past the exit delay.
 * After disarm the alarm is inactive and Frigate returns to the `disarmed` profile (detect/motion/record off).
 
 Full procedure — reviewing footage, clearing the state, and triage by trigger source — is in `docs/runbook.md`.
 
 ## Keypad entry (ADR 0003, ADR 0006, ADR 0009)
 
-A USB numeric keypad at the door is an additional local front end for when Home Assistant is unreachable. Since ADR 0009 the reader on the shop Pi holds its own Ed25519 key and a PBKDF2-SHA256 PIN verifier; the alarm stores only the public key (`SIGNER_KEYS`) and never sees the PIN. There are two input modes: a plain PIN + `Enter` is the disarm attempt (verified locally, then signed), and `*0` + `Enter` arms. A wrong PIN while armed is refused locally and published as a `keypad` audit event (`denied`/`locked`, never the PIN); any disarm attempt while disarmed is `ignored` without a comparison, so the keypad is not a PIN oracle while the alarm is off.
+A USB numeric keypad at the door is an additional local front end for when Home Assistant is unreachable. Since ADR 0009 the reader on the shop Pi holds its own Ed25519 key and an Argon2id PIN verifier (legacy PBKDF2 verifiers are migrated); the alarm stores only the public key (`SIGNER_KEYS`) and never sees the PIN. There are two input modes: a plain PIN + `Enter` is the disarm attempt (verified locally, then signed), and `*0` + `Enter` arms. A wrong PIN while armed is refused locally and published as a `keypad` audit event (`denied`/`locked`, never the PIN); any disarm attempt while disarmed is `ignored` without a comparison, so the keypad is not a PIN oracle while the alarm is off.
 
 The second mode is the no-PIN disarmed-state command set from ADR 0006. `<channel><sign>` + `Enter` (for example `1-`, `1+`) is signed by the keypad and accepted only while disarmed. shop-alarm validates the channel against `KEYPAD_CHANNELS`, audits the attempt, and forwards the raw payload to `mqtt-router` on `<prefix>/keypad/channel`; the router maps the channel to the light, radio or power. The alarm does not know which channel is which. The radio is a toggle: both `2+` and `2-` toggle it, so a second press reaches the desired state.
 

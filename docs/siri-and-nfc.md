@@ -116,7 +116,7 @@ Hold the **top edge** of the iPhone near the tag. iOS shows a notification/banne
 
 Arming assumes "the door closed means you have left". The inside tag does not change that, so scan it and leave in one motion:
 
-* Best: open the door, scan the inside tag, step out, close the door. The door closing during `arming` completes the arm.
+* Best: open the door, scan the inside tag, step out, close the door and leave it closed. The door must stay closed for the 5 s confirmation window before the alarm arms; reopening it within 5 s cancels the confirmation and keeps the alarm `arming`.
 * Also fine: scan with the door closed, then immediately open and close it on the way out.
 * Do not scan the inside tag and then stay inside for longer than the 60 s exit delay. The exit deadline completes the arm, and opening the door afterwards starts the 30 s entry delay.
 

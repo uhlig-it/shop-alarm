@@ -54,8 +54,12 @@ type Data struct {
 	State       State     `json:"state"`
 	Updated     time.Time `json:"updated"`
 	TriggeredAt time.Time `json:"triggered_at,omitempty"`
-	// ExitDeadline: arming -> armed (immediately when the door closes).
+	// ExitDeadline: arming -> armed (when the door is closed at the deadline).
 	ExitDeadline time.Time `json:"exit_deadline,omitempty"`
+	// ArmConfirmDeadline: a door close during arming must stay closed until
+	// this deadline; reopening cancels it (avoids arming on an interior close
+	// followed by reopening the door to leave).
+	ArmConfirmDeadline time.Time `json:"arm_confirm_deadline,omitempty"`
 	// EscalationDeadline: arming with the door still open -> triggered.
 	EscalationDeadline time.Time `json:"escalation_deadline,omitempty"`
 	// EntryDeadline: pending -> triggered.
@@ -472,6 +476,7 @@ func (c *Core) arm(acts *[]func(), source string) armOutcome {
 	c.triggerSource = ""
 	c.setStateLocked(acts, StateArming)
 	c.data.ExitDeadline = now.Add(c.cfg.ExitDelay)
+	c.data.ArmConfirmDeadline = time.Time{}
 	c.data.EscalationDeadline = time.Time{}
 	delay := c.cfg.ExitDelay
 	*acts = append(*acts, func() {
@@ -491,6 +496,7 @@ func (c *Core) disarm(acts *[]func(), source string) {
 	c.triggerSource = ""
 	c.clearFaultLocked(acts, "preconditions")
 	c.data.ExitDeadline = time.Time{}
+	c.data.ArmConfirmDeadline = time.Time{}
 	c.data.EscalationDeadline = time.Time{}
 	c.data.EntryDeadline = time.Time{}
 	c.data.Flashing = false
@@ -524,6 +530,7 @@ func (c *Core) rearm(acts *[]func()) {
 	c.lastReviewID = ""
 	c.triggerSource = ""
 	c.data.ExitDeadline = time.Time{}
+	c.data.ArmConfirmDeadline = time.Time{}
 	c.data.EscalationDeadline = time.Time{}
 	c.data.EntryDeadline = time.Time{}
 	c.data.TriggeredAt = time.Time{}
@@ -544,15 +551,25 @@ func (c *Core) Door(opened bool) {
 
 		switch c.data.State {
 		case StateArming:
-			if !opened {
-				// Door closed during the exit delay: armed immediately.
-				c.data.ExitDeadline = time.Time{}
-				c.data.EscalationDeadline = time.Time{}
-				c.setStateLocked(acts, StateArmedAway)
-				*acts = append(*acts, func() {
-					c.out.Event("transition", map[string]string{"to": string(StateArmedAway), "source": "door_closed"})
-				})
+			if opened {
+				// Reopening the door cancels a pending arm confirmation: the
+				// exit motion is still in progress (for example the 19:45
+				// sequence: arm with door open, close, reopen to step out).
+				if HasDeadline(c.data.ArmConfirmDeadline) {
+					c.data.ArmConfirmDeadline = time.Time{}
+					*acts = append(*acts, c.stateChangedAct(c.data))
+				}
+				break
 			}
+			// Door closed during the exit delay. Arm only after it stays
+			// closed for DoorCloseConfirm, so a close inside followed by a
+			// reopen to leave does not arm first and trip the entry delay.
+			if c.cfg.DoorCloseConfirm <= 0 {
+				c.armOnDoorClosedLocked(acts)
+				break
+			}
+			c.data.ArmConfirmDeadline = c.now().Add(c.cfg.DoorCloseConfirm)
+			*acts = append(*acts, c.stateChangedAct(c.data))
 		case StateArmedAway:
 			if opened {
 				c.enterPending(acts, "door")
@@ -638,6 +655,16 @@ func (c *Core) enterPending(acts *[]func(), source string) {
 	*acts = append(*acts, func() { c.out.Event("trigger", map[string]string{"source": source, "entry_delay": delay.String()}) })
 }
 
+func (c *Core) armOnDoorClosedLocked(acts *[]func()) {
+	c.data.ExitDeadline = time.Time{}
+	c.data.ArmConfirmDeadline = time.Time{}
+	c.data.EscalationDeadline = time.Time{}
+	c.setStateLocked(acts, StateArmedAway)
+	*acts = append(*acts, func() {
+		c.out.Event("transition", map[string]string{"to": string(StateArmedAway), "source": "door_closed"})
+	})
+}
+
 func (c *Core) trigger(acts *[]func(), source string) {
 	// review_id marks the alarm event as a person detection. A person review
 	// sets it before entering pending; every other trigger clears it, so
@@ -650,6 +677,7 @@ func (c *Core) trigger(acts *[]func(), source string) {
 	c.pendingPerson = false
 	c.triggerSource = source
 	c.data.EntryDeadline = time.Time{}
+	c.data.ArmConfirmDeadline = time.Time{}
 	c.data.Flashing = true
 	c.setStateLocked(acts, StateTriggered)
 	c.data.TriggeredAt = c.data.Updated
@@ -665,6 +693,7 @@ func (c *Core) ExitExpired() {
 		}
 		if c.doorKnown && !c.doorOpen {
 			c.data.ExitDeadline = time.Time{}
+			c.data.ArmConfirmDeadline = time.Time{}
 			c.setStateLocked(acts, StateArmedAway)
 			*acts = append(*acts, func() {
 				c.out.Event("transition", map[string]string{"to": string(StateArmedAway), "source": "exit_delay"})
@@ -674,10 +703,27 @@ func (c *Core) ExitExpired() {
 		// Door still open (or unknown, e.g. the bridge is down): keep arming,
 		// emit arming_door_open, and escalate to triggered after the grace period.
 		c.data.ExitDeadline = time.Time{}
+		c.data.ArmConfirmDeadline = time.Time{}
 		c.data.EscalationDeadline = c.now().Add(c.cfg.DoorEscalation)
 		delay := c.cfg.DoorEscalation
 		c.setStateLocked(acts, StateArming)
 		*acts = append(*acts, func() { c.out.Event("arming_door_open", map[string]string{"escalation_delay": delay.String()}) })
+	})
+}
+
+// ArmConfirmExpired completes arming after the door stayed closed for the
+// confirmation window. A reopen cancels the deadline; a door that is open or
+// unknown at the deadline simply stays arming.
+func (c *Core) ArmConfirmExpired() {
+	c.commit(func(acts *[]func()) {
+		if c.data.State != StateArming {
+			return
+		}
+		c.data.ArmConfirmDeadline = time.Time{}
+		if !c.doorKnown || c.doorOpen {
+			return
+		}
+		c.armOnDoorClosedLocked(acts)
 	})
 }
 
@@ -688,6 +734,7 @@ func (c *Core) EscalationExpired() {
 			return
 		}
 		c.data.EscalationDeadline = time.Time{}
+		c.data.ArmConfirmDeadline = time.Time{}
 		c.trigger(acts, "door_open")
 	})
 }

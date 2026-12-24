@@ -111,6 +111,88 @@ func TestArmHappyPathDoorClosed(t *testing.T) {
 	}
 }
 
+func TestArmDoorCloseConfirmCancelsOnReopen(t *testing.T) {
+	cfg := config.Config{
+		ExitDelay:        60 * time.Second,
+		DoorCloseConfirm: 5 * time.Second,
+		DoorEscalation:   60 * time.Second,
+		EntryDelay:       30 * time.Second,
+		PreArmSweep:      60 * time.Second,
+	}
+	r := &recorder{}
+	now, clock := testClock(time.Date(2026, 9, 20, 20, 0, 0, 0, time.UTC))
+	c := NewCore(cfg, r, now)
+	armedBaseline(c)
+
+	// Arm while the door is open (for example from the inside keypad/tag).
+	c.Door(true)
+	c.Command(CmdArmAway)
+	if got := c.Snapshot().State; got != StateArming {
+		t.Fatalf("state = %s, want arming", got)
+	}
+
+	// Closing starts the confirmation window, not immediate arming.
+	*clock = clock.Add(10 * time.Second)
+	c.Door(false)
+	if got := c.Snapshot().State; got != StateArming {
+		t.Fatalf("state = %s, want still arming while door close is unconfirmed", got)
+	}
+	if !HasDeadline(c.Snapshot().ArmConfirmDeadline) {
+		t.Fatal("arm confirm deadline not set")
+	}
+
+	// Reopening the door to step out cancels the confirmation.
+	*clock = clock.Add(1 * time.Second)
+	c.Door(true)
+	if got := c.Snapshot().State; got != StateArming {
+		t.Fatalf("state = %s, want arming after reopen", got)
+	}
+	if HasDeadline(c.Snapshot().ArmConfirmDeadline) {
+		t.Fatal("arm confirm deadline still set after reopen")
+	}
+
+	// Closing again and staying closed for the window arms.
+	*clock = clock.Add(1 * time.Second)
+	c.Door(false)
+	*clock = clock.Add(5 * time.Second)
+	c.ArmConfirmExpired()
+	if got := c.Snapshot().State; got != StateArmedAway {
+		t.Fatalf("state = %s, want armed_away after confirm", got)
+	}
+	if HasDeadline(c.Snapshot().ArmConfirmDeadline) || HasDeadline(c.Snapshot().ExitDeadline) {
+		t.Fatal("arm deadlines still set after arming")
+	}
+	if !hasEvent(r, "transition") {
+		t.Fatal("missing transition event")
+	}
+}
+
+func TestArmDoorCloseConfirmIgnoresOpenAtDeadline(t *testing.T) {
+	cfg := config.Config{
+		ExitDelay:        60 * time.Second,
+		DoorCloseConfirm: 5 * time.Second,
+		DoorEscalation:   60 * time.Second,
+		EntryDelay:       30 * time.Second,
+		PreArmSweep:      60 * time.Second,
+	}
+	r := &recorder{}
+	now, clock := testClock(time.Date(2026, 9, 20, 20, 0, 0, 0, time.UTC))
+	c := NewCore(cfg, r, now)
+	armedBaseline(c)
+
+	c.Command(CmdArmAway)
+	c.Door(true)
+	*clock = clock.Add(10 * time.Second)
+	c.Door(false)
+	*clock = clock.Add(1 * time.Second)
+	c.Door(true)
+	*clock = clock.Add(5 * time.Second)
+	c.ArmConfirmExpired()
+	if got := c.Snapshot().State; got != StateArming {
+		t.Fatalf("state = %s, want still arming", got)
+	}
+}
+
 func TestArmExitDelayDoorOpenEscalates(t *testing.T) {
 	r := &recorder{}
 	c, clock := testCore(t, r)
