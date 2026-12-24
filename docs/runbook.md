@@ -68,16 +68,11 @@ After disarming: review, fix whatever caused it, and re-arm when you leave (arm 
 
 ## The door/exit gotcha (cause of the 2026-09-24 false alarm)
 
-Arming assumes "the door closed ⇒ you have left". If the door was **already open** when you armed:
+Arming assumes "the door closed ⇒ you have left". Closing the door during `arming` now starts a 5 s `DOOR_CLOSE_CONFIRM` window; the alarm arms only if the door stays closed for the whole window. Reopening the door within those 5 s cancels the confirmation and keeps the alarm `arming`.
 
-1. `ARM_AWAY` → `arming` (the open door is treated as part of the exit).
-2. you close the door → `armed_away` (that exit rule fires immediately).
-3. you open the door again to actually step out → `pending`, the 30 s entry delay starts.
-4. if you do not disarm within those 30 s → `triggered` (source `entry_delay`).
+This is the fix for the 2026-12-23 19:45 sequence: the alarm was armed at 19:45:32, the door opened at 19:45:36.787, closed at 19:45:42.208 and reopened 0.763 s later at 19:45:42.971. Previously the close armed immediately and the reopen started the 30 s entry delay; now the reopen cancels the confirmation. When the door finally closes and stays closed for 5 s → `armed_away` (`source: door_closed`). The alarm still triggers if the door is open at the exit deadline and remains open through the escalation grace (120 s total). Arm **after** the door is closed, or arm and leave in one motion (arm → open → close, without re-opening); do not stay inside past the exit delay. The transition diagram is in the [README](../README.md#state-machine).
 
-So arm **after** the door is closed, or arm and leave in one motion (arm → open → close, without re-opening). The state machine is intentionally unchanged here (user decision 2026-09-24); this is a usage case, not a bug. The transition diagram is in the [README](../README.md#state-machine).
-
-The inside NFC tag follows the same rule: open the door, scan the tag, step out and close the door (or scan with the door closed and open/close it immediately). Do not arm and then stay inside past the exit delay. Details: `docs/siri-and-nfc.md`.
+The inside NFC tag follows the same rule: open the door, scan the tag, step out and close the door (the door must stay closed for the 5 s confirmation window), or scan with the door closed and open/close it immediately. Do not arm and then stay inside past the exit delay. Details: `docs/siri-and-nfc.md`.
 
 ## Which trigger was it?
 

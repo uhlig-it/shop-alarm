@@ -371,7 +371,9 @@ func (e *Engine) ArmSequence() {
 	if !e.isReady() {
 		return
 	}
-	e.Publish(e.cfg.LightTopic, []byte("off"), 0, false)
+	start := time.Now()
+	slog.Info("arm sequence", "step", "start")
+	e.publishActor(e.cfg.LightTopic, []byte("off"), 0, false, "arm", "light_off", start)
 	time.AfterFunc(2*time.Second, func() { e.Publish(e.cfg.PowerTopic, []byte("off"), 0, false) })
 	e.Publish(e.cfg.Blink1Topic, []byte(`{"color":{"r":255,"g":0,"b":0}}`), 0, false)
 	e.VerifyProfile()
@@ -381,11 +383,29 @@ func (e *Engine) DisarmSequence() {
 	if !e.isReady() {
 		return
 	}
+	start := time.Now()
+	slog.Info("disarm sequence", "step", "start")
 	e.Publish(e.cfg.PowerTopic, []byte("on"), 0, false)
 	time.AfterFunc(2*time.Second, func() { e.Publish(e.cfg.RadioTopic, []byte("on"), 0, false) })
 	e.Publish(e.cfg.Blink1Topic, []byte(`{"color":{"r":0,"g":255,"b":0}}`), 0, false)
-	e.Publish(e.cfg.LightTopic, []byte("on"), 0, false)
+	e.publishActor(e.cfg.LightTopic, []byte("on"), 0, false, "disarm", "light_on", start)
 	e.VerifyProfile()
+}
+
+// publishActor publishes one actor command and logs how long the publish took
+// (from the start of the actor sequence) so the arm/light path can be timed
+// separately from the keypad's signing path.
+func (e *Engine) publishActor(topic string, payload []byte, qos byte, retained bool, sequence, step string, start time.Time) {
+	tok := e.client.Publish(topic, qos, retained, payload)
+	go func() {
+		tok.Wait()
+		if err := tok.Error(); err != nil {
+			slog.Error("publish failed", "topic", topic, "error", err)
+			return
+		}
+		slog.Info("actor command published", "sequence", sequence, "step", step,
+			"topic", topic, "ms", time.Since(start).Milliseconds())
+	}()
 }
 
 // VerifyProfile re-publishes the desired Frigate profile and verifies the
@@ -493,6 +513,7 @@ func (e *Engine) syncTimers(now time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.setTimerLocked("exit", d.ExitDeadline, now, func() { e.core.ExitExpired() })
+	e.setTimerLocked("arm_confirm", d.ArmConfirmDeadline, now, func() { e.core.ArmConfirmExpired() })
 	e.setTimerLocked("escalation", d.EscalationDeadline, now, func() { e.core.EscalationExpired() })
 	e.setTimerLocked("entry", d.EntryDeadline, now, func() { e.core.EntryExpired() })
 }

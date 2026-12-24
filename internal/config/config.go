@@ -78,6 +78,7 @@ type Config struct {
 
 	// Timing
 	ExitDelay              time.Duration // arm -> door-closed-or-arm deadline
+	DoorCloseConfirm       time.Duration // door must stay closed this long during arming before it arms
 	DoorEscalation         time.Duration // additional delay with the door still open -> triggered
 	EntryDelay             time.Duration // trigger -> triggered
 	SupervisionCameraDelay time.Duration // frigate loss while armed -> triggered
@@ -177,6 +178,9 @@ func Load() (Config, error) {
 
 	var err error
 	if cfg.ExitDelay, err = dur("EXIT_DELAY", 60*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.DoorCloseConfirm, err = dur("DOOR_CLOSE_CONFIRM", 5*time.Second); err != nil {
 		return Config{}, err
 	}
 	if cfg.DoorEscalation, err = dur("DOOR_ESCALATION_DELAY", 60*time.Second); err != nil {
